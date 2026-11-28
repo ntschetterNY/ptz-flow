@@ -1,5 +1,5 @@
 /**
- * Turns Stream Deck + dial clicks into a smooth joystick speed for each axis.
+ * Turns Stream Deck + dial clicks, and held "nudge" keys, into a smooth joystick speed for each axis.
  *
  * The speed follows how fast the dial is turning (clicks per second over a short window), eased so it
  * ramps up and glides back down to a stop instead of jumping. While anything is moving, the combined
@@ -38,6 +38,8 @@ const DEFAULTS: JogOptions = {
 export class JogMixer {
 	readonly #clicks: Record<Axis, Click[]> = { pan: [], tilt: [], zoom: [] };
 	readonly #speed: Record<Axis, number> = { pan: 0, tilt: 0, zoom: 0 };
+	/** Speeds asked for by keys being held down; they take priority over dial turning. */
+	readonly #held: Record<Axis, number | undefined> = { pan: undefined, tilt: undefined, zoom: undefined };
 	readonly #opts: JogOptions;
 	#timer: unknown;
 	#inFlight = false;
@@ -73,15 +75,23 @@ export class JogMixer {
 		if (this.#timer === undefined) this.beat();
 	}
 
-	/** Forget an axis's turning (e.g. the dial switched to another axis); it eases to a stop. */
+	/** A key is held: move this axis at `speed` (-1...1), easing in, until `release`. */
+	hold(axis: Axis, speed: number): void {
+		this.#held[axis] = Math.max(-1, Math.min(1, speed));
+		if (this.#timer === undefined) this.beat();
+	}
+
+	/** Let go of an axis (key released, or the dial switched to another axis); it eases to a stop. */
 	release(axis: Axis): void {
 		this.#clicks[axis] = [];
+		this.#held[axis] = undefined;
 	}
 
 	/** Stop everything at once. */
 	stopAll(): void {
 		for (const a of ["pan", "tilt", "zoom"] as Axis[]) {
 			this.#clicks[a] = [];
+			this.#held[a] = undefined;
 			this.#speed[a] = 0;
 		}
 		if (this.#timer !== undefined) this.#opts.clearTimer(this.#timer);
@@ -98,11 +108,13 @@ export class JogMixer {
 			const recent = this.#clicks[axis].filter((c) => t - c.at <= windowMs);
 			this.#clicks[axis] = recent;
 			const rate = (recent.reduce((sum, c) => sum + c.amount, 0) * 1000) / windowMs;
-			const target = Math.max(-1, Math.min(1, rate / fullSpeedRate));
+			const held = this.#held[axis];
+			const target = held ?? Math.max(-1, Math.min(1, rate / fullSpeedRate));
 			let v = this.#speed[axis] + (target - this.#speed[axis]) * easing;
 			if (target === 0 && Math.abs(v) < 0.02) v = 0;
+			if (held !== undefined && Math.abs(v - held) < 0.005) v = held;
 			this.#speed[axis] = v;
-			if (v !== 0 || recent.length > 0) anyMoving = true;
+			if (v !== 0 || recent.length > 0 || (held !== undefined && held !== 0)) anyMoving = true;
 		}
 
 		if (anyMoving) {

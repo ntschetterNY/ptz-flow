@@ -93,3 +93,27 @@ test("key pictures are well-formed SVG and escape names", () => {
 	assert.ok(b.includes('xlink:href="data:image/jpeg;base64,AAAA"'));
 	assert.equal(escapeXML(`"'`), "&quot;&apos;");
 });
+
+test("holding a key eases up to its speed, and letting go glides to a stop", async () => {
+	const h = harness();
+	h.mixer.hold("tilt", 0.6);
+	const first = h.mixer.value("tilt");
+	assert.ok(first > 0 && first < 0.6, "eases in");
+	for (let i = 0; i < 30; i++) h.tick();
+	assert.equal(h.mixer.value("tilt"), 0.6, "settles exactly on the held speed and keeps sending");
+	assert.ok(h.pending() > 0, "still beating while held");
+	h.mixer.hold("pan", -0.35);
+	await new Promise((r) => setImmediate(r)); // let the previous command finish
+	h.tick();
+	await new Promise((r) => setImmediate(r));
+	const [p, t] = h.sent.at(-1);
+	assert.ok(p < 0 && t > 0, "two held keys combine");
+	h.mixer.release("tilt");
+	h.mixer.release("pan");
+	let beats = 0;
+	while (h.pending() > 0 && beats < 100) { h.tick(); beats++; }
+	await new Promise((r) => setImmediate(r));
+	assert.equal(h.mixer.value("tilt"), 0);
+	assert.ok(beats > 3, "glides rather than halting");
+	assert.equal(h.stops(), 1);
+});

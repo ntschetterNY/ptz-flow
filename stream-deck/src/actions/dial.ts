@@ -12,9 +12,10 @@ import streamDeck, {
 } from "@elgato/streamdeck";
 import type { JsonValue } from "@elgato/utils";
 
+import { mixer } from "../mixer";
 import { ptzState, send } from "../ptzflow";
 import { COLORS, toDataURL } from "../render";
-import { JogMixer, type Axis } from "../jog";
+import type { Axis } from "../jog";
 import { answerOptions } from "./base";
 
 type DialSettings = { axis?: Axis; speed?: "fine" | "normal" | "fast" };
@@ -22,9 +23,6 @@ type DialSettings = { axis?: Axis; speed?: "fine" | "normal" | "fast" };
 const AXES: Axis[] = ["pan", "tilt", "zoom"];
 const LABEL: Record<Axis, string> = { pan: "Pan", tilt: "Tilt", zoom: "Zoom" };
 const GAIN = { fine: 0.5, normal: 1, fast: 2 } as const;
-
-/** Every dial feeds one mixer, so turning the pan and tilt dials together moves the camera diagonally. */
-const mixer = new JogMixer((pan, tilt, zoom) => send("jog", pan.toFixed(3), tilt.toFixed(3), zoom.toFixed(3)), () => send("jog", "stop"));
 
 function icon(axis: Axis): string {
 	const c = COLORS.text;
@@ -51,7 +49,9 @@ export class PTZDialAction extends SingletonAction<DialSettings> {
 
 	constructor() {
 		super();
-		mixer.onChange = () => void this.#refreshAll();
+		mixer.onChange = () => {
+			if (this.#dials.size > 0) void this.#refreshAll();
+		};
 	}
 
 	override async onWillAppear(ev: WillAppearEvent<DialSettings>): Promise<void> {

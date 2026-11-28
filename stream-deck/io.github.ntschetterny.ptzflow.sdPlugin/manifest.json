@@ -151,6 +151,24 @@
 			"PropertyInspectorPath": "ui/power.html"
 		},
 		{
+			"Name": "Hold to Move",
+			"UUID": "io.github.ntschetterny.ptzflow.nudge",
+			"Icon": "imgs/actions/nudge",
+			"Tooltip": "Hold to pan, tilt or zoom. The camera eases in, and glides to a stop when you let go.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/nudge-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": false,
+			"PropertyInspectorPath": "ui/nudge.html"
+		},
+		{
 			"Name": "Pan / Tilt / Zoom Dial",
 			"UUID": "io.github.ntschetterny.ptzflow.ptz",
 			"Icon": "imgs/actions/dial",

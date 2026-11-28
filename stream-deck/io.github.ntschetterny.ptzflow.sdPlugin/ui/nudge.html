@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<title>Hold to Move</title>
+	<link rel="stylesheet" href="pi.css" />
+	<script src="pi.js"></script>
+</head>
+<body>
+	<div class="status" id="status">Looking for PTZ Flow…</div>
+	<div class="row"><label>Direction</label><div class="field"><select data-setting="direction">
+		<option value="left">Pan left</option><option value="right">Pan right</option>
+		<option value="up">Tilt up</option><option value="down">Tilt down</option>
+		<option value="in">Zoom in</option><option value="out">Zoom out</option>
+	</select></div></div>
+	<div class="row"><label>Speed</label><div class="field"><select data-setting="speed">
+		<option value="fine">Fine (slow creep)</option><option value="normal" selected>Normal</option><option value="fast">Fast</option>
+	</select></div></div>
+	<p class="hint">Hold the key to move; let go and the camera glides to a stop. Holding two keys (for example Pan right and Tilt up) moves diagonally. PTZ Flow&rsquo;s joystick Fine / Fast setting also applies.</p>
+</body>
+</html>
