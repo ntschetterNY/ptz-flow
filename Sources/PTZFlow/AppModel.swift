@@ -19,6 +19,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var connected = false
     @Published var moves: [Move]
     @Published private(set) var runningMoveID: String?
+    /// The last move started (stays set after it arrives), so a Stream Deck key can stay lit.
+    @Published private(set) var lastMoveID: String?
+    /// The last Ecamm scene PTZ Flow switched to.
+    @Published private(set) var activeScene: String?
+    /// Scenes PTZ Flow has switched to before, offered in the Stream Deck plugin's dropdowns.
+    private var knownScenes: [String] = UserDefaults.standard.stringArray(forKey: "knownScenes") ?? []
     @Published private(set) var progress: Double = 0
     @Published var focusMode: FocusMode = FocusMode(rawValue: UserDefaults.standard.string(forKey: "focusMode") ?? "") ?? .smoothAuto {
         didSet { UserDefaults.standard.set(focusMode.rawValue, forKey: "focusMode") }
@@ -111,6 +117,7 @@ final class AppModel: ObservableObject {
         }
         moveTask?.cancel()
         runningMoveID = runningID
+        if let runningID { lastMoveID = runningID }
         progress = 0
         addLog("Going to “\(label)”")
         let focus = focusMode
@@ -507,6 +514,11 @@ final class AppModel: ObservableObject {
             addLog("Ecamm didn't switch to “\(scene)”: \(err)")
         } else {
             addLog("Ecamm scene → \(scene)")
+            activeScene = scene
+            if !knownScenes.contains(where: { $0.caseInsensitiveCompare(scene) == .orderedSame }) {
+                knownScenes.append(scene)
+                UserDefaults.standard.set(knownScenes, forKey: "knownScenes")
+            }
         }
         if let move = moves.first(where: { $0.ecammScene?.caseInsensitiveCompare(scene) == .orderedSame }) {
             run(moveID: move.id)
@@ -515,7 +527,7 @@ final class AppModel: ObservableObject {
 
     private func startServer() {
         let server = ControlServer { [weak self] route in
-            await self?.handle(route: route) ?? (status: 404, body: #"{"error":"not ready"}"#)
+            await self?.handle(route: route) ?? .json(404, #"{"error":"not ready"}"#)
         }
         do {
             try server.start()
@@ -525,44 +537,81 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func handle(route: [String]) -> (status: Int, body: String) {
+    private func handle(route: [String]) -> ControlResponse {
         switch (route.first, route.count) {
         case ("scene", 2):
             trigger(scene: route[1])
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
         case ("power", 2):
             switch route[1].lowercased() {
             case "on": turnOn()
             case "off": turnOff()
-            default: return (404, #"{"error":"use /power/on or /power/off"}"#)
+            default: return .json(404, #"{"error":"use /power/on or /power/off"}"#)
             }
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
         case ("preset", 2):
-            guard let n = Int(route[1]), n >= 1, n <= min(4, moves.count) else { return (404, #"{"error":"use /preset/1 to /preset/4"}"#) }
+            guard let n = Int(route[1]), n >= 1, n <= min(4, moves.count) else { return .json(404, #"{"error":"use /preset/1 to /preset/4"}"#) }
             recallPreset(n)
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
         case ("move", 2):
-            guard moves.contains(where: { $0.id == route[1] }) else { return (404, #"{"error":"unknown move"}"#) }
+            guard moves.contains(where: { $0.id == route[1] }) else { return .json(404, #"{"error":"unknown move"}"#) }
             run(moveID: route[1])
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
         case ("track", 2):
             switch route[1].lowercased() {
             case "on": startTracking()
             case "off": setTracking(false)
             case "toggle": setTracking(!trackingEnabled)
-            default: return (404, #"{"error":"use /track/on, /track/off or /track/toggle"}"#)
+            default: return .json(404, #"{"error":"use /track/on, /track/off or /track/toggle"}"#)
             }
-            return (200, "{\"tracking\":\(trackingEnabled)}")
+            return .json(200, "{\"tracking\":\(trackingEnabled)}")
         case ("focus", 1):
             refocus()
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
         case ("stop", 1):
             stop()
-            return (200, #"{"ok":true}"#)
+            return .json(200, #"{"ok":true}"#)
+        case ("state", 1):
+            return .json(remoteState)
+        case ("thumbnail", 2):
+            guard let data = thumbnailStore.data(for: route[1]) else { return .json(404, #"{"error":"no picture"}"#) }
+            return ControlResponse(status: 200, body: data, contentType: "image/jpeg")
+        case ("jog", _):
+            guard let jog = RemoteJog.parse(route) else { return .json(404, #"{"error":"use /jog/<pan>/<tilt>/<zoom>, each -1 to 1, or /jog/stop"}"#) }
+            remoteJog(jog)
+            return .json(200, #"{"ok":true}"#)
         case ("status", 1):
-            return (200, "{\"connected\":\(connected),\"running\":\(runningMoveID.map { "\"\($0)\"" } ?? "null"),\"tracking\":\(trackingEnabled),\"version\":\"\(AppVersion.running)\"}")
+            return .json(200, "{\"connected\":\(connected),\"running\":\(runningMoveID.map { "\"\($0)\"" } ?? "null"),\"tracking\":\(trackingEnabled),\"version\":\"\(AppVersion.running)\"}")
         default:
-            return (404, #"{"error":"unknown route"}"#)
+            return .json(404, #"{"error":"unknown route"}"#)
+        }
+    }
+
+    /// Everything the Stream Deck plugin shows: see `RemoteState`.
+    var remoteState: RemoteState {
+        RemoteState(
+            version: AppVersion.running, connected: connected, running: runningMoveID, progress: progress,
+            lastMove: lastMoveID, scene: activeScene, tracking: trackingEnabled, power: powerStatus,
+            focusMode: focusMode.rawValue,
+            scenes: RemoteState.sceneNames(moves, extra: knownScenes),
+            moves: RemoteState.moveInfos(moves) { thumbnails[$0] != nil })
+    }
+
+    private var remoteJogTimeout: Task<Void, Never>?
+
+    /// A Stream Deck dial is turning. Drives the camera like the joystick, and stops it if the
+    /// dial goes quiet for `RemoteJog.deadman` seconds (or the plugin goes away mid-turn).
+    func remoteJog(_ jog: RemoteJog) {
+        remoteJogTimeout?.cancel()
+        guard !jog.isStill else {
+            releaseJog()
+            return
+        }
+        self.jog(x: jog.pan, y: -jog.tilt, zoom: jog.zoom)
+        remoteJogTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(RemoteJog.deadman * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.releaseJog()
         }
     }
 

@@ -14,3 +14,27 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+
+  stream-deck-plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: stream-deck
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: stream-deck/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Type check
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build, validate and pack
+        run: npm run pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stream-deck-plugin
+          path: build/io.github.ntschetterny.ptzflow.streamDeckPlugin

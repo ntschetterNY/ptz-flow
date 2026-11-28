@@ -125,6 +125,41 @@ final class ControlServerTests: XCTestCase {
     }
 }
 
+final class RemoteStateTests: XCTestCase {
+    func testJogParsing() {
+        XCTAssertEqual(RemoteJog.parse(["jog", "0.5", "-0.25", "0"]), RemoteJog(pan: 0.5, tilt: -0.25, zoom: 0))
+        XCTAssertEqual(RemoteJog.parse(["jog", "3", "-9"]), RemoteJog(pan: 1, tilt: -1, zoom: 0))
+        XCTAssertEqual(RemoteJog.parse(["jog", "stop"]), RemoteJog(pan: 0, tilt: 0, zoom: 0))
+        XCTAssertTrue(RemoteJog.parse(["jog", "stop"])!.isStill)
+        XCTAssertNil(RemoteJog.parse(["jog"]))
+        XCTAssertNil(RemoteJog.parse(["jog", "fast"]))
+        XCTAssertNil(RemoteJog.parse(["jog", "nan", "0", "0"]))
+        XCTAssertNil(RemoteJog.parse(["jog", "0", "0", "0", "0"]))
+    }
+
+    func testScenesAndPresets() throws {
+        let moves = [
+            Move(id: "a", name: "Wide", ecammScene: "Walk-in", end: .home, duration: 3, easing: .silk),
+            Move(id: "b", name: "Pulpit", ecammScene: "Sermon", end: .home, duration: 3, easing: .silk),
+            Move(id: "c", name: "Spare", ecammScene: "", end: .home, duration: 3, easing: .silk),
+            Move(id: "d", name: "Band", ecammScene: nil, end: .home, duration: 3, easing: .silk),
+            Move(id: "e", name: "Fifth", ecammScene: "sermon", end: .home, duration: 3, easing: .silk),
+        ]
+        XCTAssertEqual(RemoteState.sceneNames(moves, extra: ["Slides", "WALK-IN", " "]), ["Walk-in", "Sermon", "Slides"])
+        let infos = RemoteState.moveInfos(moves) { $0 == "b" }
+        XCTAssertEqual(infos.map(\.preset), [1, 2, 3, 4, nil])
+        XCTAssertEqual(infos[1].hasThumbnail, true)
+        XCTAssertNil(infos[2].scene)
+
+        let state = RemoteState(version: "0.6.0", connected: true, running: nil, progress: 0, lastMove: "b",
+                                scene: "Sermon", tracking: false, power: nil, focusMode: "Smooth auto",
+                                scenes: ["Sermon"], moves: infos)
+        let json = try XCTUnwrap(String(data: ControlResponse.json(state).body, encoding: .utf8))
+        XCTAssertTrue(json.contains(#""lastMove":"b""#))
+        XCTAssertEqual(try JSONDecoder().decode(RemoteState.self, from: Data(json.utf8)), state)
+    }
+}
+
 final class SilkTests: XCTestCase {
     func testSilkStartsAndEndsWithNoKick() {
         // Velocity and acceleration are ~0 at both ends.

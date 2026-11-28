@@ -29,6 +29,11 @@ struct ThumbnailStore {
         return rep.cgImage
     }
 
+    /// The saved JPEG as-is (for the Stream Deck plugin's preset keys).
+    func data(for id: String) -> Data? {
+        try? Data(contentsOf: url(for: id))
+    }
+
     func delete(for id: String) {
         try? FileManager.default.removeItem(at: url(for: id))
     }

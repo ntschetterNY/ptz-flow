@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<title>Pan / Tilt / Zoom Dial</title>
+	<link rel="stylesheet" href="pi.css" />
+	<script src="pi.js"></script>
+</head>
+<body>
+	<div class="status" id="status">Looking for PTZ Flow…</div>
+	<div class="row"><label>Axis</label><div class="field"><select data-setting="axis">
+		<option value="pan">Pan</option><option value="tilt">Tilt</option><option value="zoom">Zoom</option>
+	</select></div></div>
+	<div class="row"><label>Speed</label><div class="field"><select data-setting="speed">
+		<option value="fine">Fine</option><option value="normal" selected>Normal</option><option value="fast">Fast</option>
+	</select></div></div>
+	<p class="hint">Turn faster to move faster; let go and the camera glides to a stop. Press the dial to switch between pan, tilt and zoom. Tap the screen to stop. The joystick&rsquo;s Fine / Fast setting in PTZ Flow also applies.</p>
+</body>
+</html>

@@ -8,10 +8,34 @@ import Network
 ///     GET http://127.0.0.1:7350/move/pulpit    run a move by id, without touching Ecamm
 ///     GET http://127.0.0.1:7350/stop           stop the camera where it is
 ///     GET http://127.0.0.1:7350/status         JSON status
+///     GET http://127.0.0.1:7350/state          full JSON state (scenes, presets, moves, what's live), for the Stream Deck plugin
 ///
 /// It only listens on the loopback address, so nothing else on the network can reach it.
+public struct ControlResponse: Sendable {
+    public var status: Int
+    public var body: Data
+    public var contentType: String
+
+    public init(status: Int, body: Data, contentType: String) {
+        self.status = status
+        self.body = body
+        self.contentType = contentType
+    }
+
+    public static func json(_ status: Int, _ text: String) -> ControlResponse {
+        ControlResponse(status: status, body: Data(text.utf8), contentType: "application/json")
+    }
+
+    public static func json<T: Encodable>(_ value: T) -> ControlResponse {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return .json(500, #"{"error":"encoding failed"}"#) }
+        return ControlResponse(status: 200, body: data, contentType: "application/json")
+    }
+}
+
 public final class ControlServer: @unchecked Sendable {
-    public typealias Handler = @Sendable (_ route: [String]) async -> (status: Int, body: String)
+    public typealias Handler = @Sendable (_ route: [String]) async -> ControlResponse
 
     public static let defaultPort: UInt16 = 7350
 
@@ -48,16 +72,13 @@ public final class ControlServer: @unchecked Sendable {
             let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             let route = ControlServer.route(fromRequest: text)
             Task {
-                var status = 400
-                var body = #"{"error":"bad request"}"#
-                if let route {
-                    let result = await handler(route)
-                    status = result.status
-                    body = result.body
-                }
-                let reason = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Error")
-                let response = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                var result = ControlResponse.json(400, #"{"error":"bad request"}"#)
+                if let route { result = await handler(route) }
+                let reason = result.status == 200 ? "OK" : (result.status == 404 ? "Not Found" : "Error")
+                let head = "HTTP/1.1 \(result.status) \(reason)\r\nContent-Type: \(result.contentType)\r\n"
+                    + "Content-Length: \(result.body.count)\r\nCache-Control: no-store\r\n"
+                    + "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(head.utf8) + result.body, completion: .contentProcessed { _ in connection.cancel() })
             }
         }
     }

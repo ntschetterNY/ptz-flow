@@ -1,0 +1,100 @@
+# Stream Deck plugin
+
+PTZ Flow has its own Stream Deck plugin. Instead of typing URLs into a Web Requests key, you drag a **PTZ Flow** action onto a key and pick the scene or preset from a list. The keys show what's happening live, and on a Stream Deck + the dials pan, tilt and zoom the camera smoothly.
+
+The plugin talks to PTZ Flow on the same Mac (`127.0.0.1:7350`), so **Stream Deck and PTZ Flow must run on the same computer**, and PTZ Flow must be open. It needs **PTZ Flow 0.6.0 or later** and **Stream Deck 7.1 or later**.
+
+## Install
+
+1. Get `io.github.ntschetterny.ptzflow.streamDeckPlugin`. It's attached to each [GitHub release](https://github.com/ntschetterNY/ptz-flow/releases) as `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin`. You can also build it yourself (see below).
+2. Double-click it. Stream Deck asks whether to install **PTZ Flow**. Click **Install**.
+3. In Stream Deck's action list on the right, open the **PTZ Flow** group.
+
+No Elgato account or Marketplace approval is needed. To update, double-click a newer file; your keys keep their settings.
+
+## The actions
+
+| Action | Press does | The key shows |
+| --- | --- | --- |
+| **Ecamm Scene** | Switches Ecamm to the scene and glides the camera to the move mapped to that scene | **Red** with "LIVE" while that scene is the one PTZ Flow last switched to, plus an amber bar while the camera glides |
+| **Preset** | Goes to preset 1, 2, 3 or 4 (the four tiles in PTZ Flow) | The preset's picture and name. **Amber** frame with a progress bar while gliding, **green** frame once it's there |
+| **Move** | Runs any saved move, without changing the Ecamm scene | Same as Preset |
+| **AI Tracking** | Toggles tracking (or just on, or just off) | **Blue** while PTZ Flow is following someone |
+| **Stop** | Holds the camera where it is | Turns red while something is moving |
+| **Refocus** | Focuses once on the current shot and holds it | The focus mode |
+| **Camera Power** | Turn On (wake, then go to the Turn On shot) or Turn Off (park, then standby) | "Waking camera…" etc. while it works, and whether the camera is on |
+| **Pan / Tilt / Zoom Dial** (Stream Deck + only) | Turn to move; press to switch between pan, tilt and zoom; tap the screen to stop | The axis and current speed |
+
+When PTZ Flow isn't running, the keys go grey and say *Offline*. Pressing one then shows Stream Deck's warning triangle.
+
+### Choosing a scene, preset or move
+
+Click the key in the Stream Deck app. The settings panel underneath lists PTZ Flow's real scenes, presets and moves.
+
+- **Scenes** are the Ecamm scene names you typed on your moves in PTZ Flow, plus any scene PTZ Flow has switched to before. For a scene that isn't listed yet, pick **Type a name…** and type it exactly as it's spelled in Ecamm.
+- **Presets** are listed as `1: Full stage wide` and so on. If you reorder moves in PTZ Flow, the preset keys follow the new order.
+- **Moves** are listed by name. A Move key stays linked to that move even if you rename it.
+
+The lists fill in only while PTZ Flow is running. The top of the panel says *PTZ Flow 0.6.0* when it's connected.
+
+### Dials (Stream Deck +)
+
+Put the **Pan / Tilt / Zoom Dial** action on one, two or three dials, and set each one's axis (or press the dial to step through pan, tilt and zoom).
+
+- Turn slowly for a slow, fine creep, and faster for a faster move. Let go and the camera glides to a stop instead of halting.
+- Turning two dials at once moves both axes together (for example, a diagonal pan and tilt).
+- **Speed** in the dial's settings (Fine, Normal or Fast) scales how much a turn does. PTZ Flow's joystick **Fine / Fast** setting also applies.
+- Tap the touch screen above a dial to stop the camera.
+- If Stream Deck quits while a dial is turning, PTZ Flow stops the camera by itself within half a second.
+
+## Suggested layout (15-key Stream Deck)
+
+| | | | | |
+| --- | --- | --- | --- | --- |
+| Scene: Walk-in | Scene: Worship | Scene: Sermon | Scene: Prayer | Scene: Slides |
+| Preset 1 | Preset 2 | Preset 3 | Preset 4 | AI Tracking |
+| Camera Power: On | Camera Power: Off | Refocus | | Stop |
+
+Keep **Stop** in the same corner on every page so it's easy to find.
+
+## Coming from Web Requests keys
+
+The plugin replaces the Web Requests keys from the earlier setup guide. Both work at the same time, so you can switch over one key at a time. Delete a Web Requests key once its PTZ Flow key is in place. The rest of the earlier setup still applies:
+
+- In Ecamm, remove the camera-preset recall from each scene, so the camera isn't moved twice.
+- Turn on AppleScript in Ecamm › Preferences › Remote Control, and click **Allow** the first time macOS asks whether PTZ Flow may control Ecamm Live.
+
+## Troubleshooting
+
+- **Every key says Offline.** Open PTZ Flow. If it is open, check `http://127.0.0.1:7350/state` in a browser on the same Mac. It should show a page of text starting with `{"connected"`. If it says "unknown route", PTZ Flow is older than 0.6.0; update it.
+- **A scene key never turns red.** PTZ Flow lights the scene it last switched to. If someone changes scenes in Ecamm directly, the key doesn't know. Also check the Ecamm switch worked: PTZ Flow's log shows "Ecamm scene → …".
+- **A preset key has no picture.** In PTZ Flow, press **Save end point** on that preset (or Go to it once). The key picks up the new picture within about 30 seconds.
+- **The settings panel lists nothing.** PTZ Flow isn't running, or has no moves yet.
+
+## For developers
+
+The plugin lives in [`stream-deck/`](../stream-deck) and uses Elgato's official Node.js SDK (`@elgato/streamdeck` v3). The key pictures are drawn as SVG in `src/render.ts`.
+
+```bash
+scripts/build-stream-deck-plugin.sh            # builds build/io.github.ntschetterny.ptzflow.streamDeckPlugin
+scripts/build-stream-deck-plugin.sh --install  # ...and opens it, so Stream Deck installs it
+
+cd stream-deck
+npm ci
+npm test            # dial easing, key pictures, and the HTTP calls (against a stand-in PTZ Flow)
+npm run watch       # live-reload while developing (after: npx streamdeck link io.github.ntschetterny.ptzflow.sdPlugin)
+npm run icons       # re-draw the static icons in imgs/ after changing src/render.ts
+```
+
+### What PTZ Flow exposes for it
+
+These routes were added in 0.6.0 alongside the existing ones (`/scene`, `/preset`, `/move`, `/track`, `/stop`, `/focus`, `/power`, `/status`):
+
+| Route | What it does |
+| --- | --- |
+| `/state` | JSON: version, camera connected, running move and its progress, last move, live scene, tracking, power status, focus mode, every known scene, and every move (with its preset number and whether it has a picture) |
+| `/thumbnail/<move id>` | The move's end-point picture (JPEG) |
+| `/jog/<pan>/<tilt>/<zoom>` | Joystick speed, each -1 to 1. The plugin repeats it about every 80 ms while a dial turns. PTZ Flow stops the camera if no new one arrives for 0.4 s |
+| `/jog/stop` | Stop jogging now |
+
+The plugin checks `/state` twice a second while any PTZ Flow key is on screen, and every two seconds while PTZ Flow is closed.

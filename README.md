@@ -19,6 +19,7 @@ Early starter. It compiles and its unit tests run on GitHub Actions (macOS). **I
 | NDI preview (loads the NDI runtime at launch; low-bandwidth stream) | written, needs the NDI SDK for Apple installed |
 | AI tracking (Apple Vision on-device, 1€ filter, dead zone, zoom-aware, eased start/stop) | written, needs tuning on the real stage |
 | Stream Deck / script trigger (`http://127.0.0.1:7350/scene/<name>`) | written |
+| Stream Deck plugin: scene/preset/move keys with dropdowns and live state, Stream Deck + dials | written, plugin unit-tested, needs a try on the real Stream Deck |
 | Ecamm scene switch (AppleScript) | written, AppleScript wording to verify |
 | Focus modes (manual / smooth auto / one-push) | written |
 | Update notice with a link to GitHub releases | written |
@@ -52,12 +53,15 @@ The left side is split: four **preset tiles** on top (each shows a picture of wh
 
 ### Stream Deck setup (Stream Deck → PTZ Flow → Ecamm + camera)
 
-1. In the Stream Deck app, open the Marketplace and install **Web Requests** (by Adrian Mullings).
-2. Drag its **HTTP** action onto a key. Set the method to `GET` and the URL to `http://127.0.0.1:7350/scene/Sermon`. Make one key per scene, and write spaces as `%20`.
-3. Remove the old Ecamm scene action from those keys. PTZ Flow switches the Ecamm scene itself.
-4. In Ecamm, remove the camera-preset recall from each scene, so the camera isn't moved twice.
-5. Turn on AppleScript in Ecamm › Preferences › Remote Control. The first time PTZ Flow switches a scene, macOS asks "PTZ Flow wants to control Ecamm Live". Click **Allow**.
-6. In PTZ Flow, give each move the matching Ecamm scene name, spelled exactly as it is in Ecamm.
+**Recommended: the PTZ Flow Stream Deck plugin.** Double-click `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin` from a release (or build it with `scripts/build-stream-deck-plugin.sh`). You get scene, preset, move, tracking, stop, refocus and camera-power keys with dropdowns of your real scenes and presets, keys that light up for the live scene and running preset, and smooth pan/tilt/zoom on Stream Deck + dials. See [docs/STREAM-DECK.md](docs/STREAM-DECK.md).
+
+Either way, also:
+
+1. In Ecamm, remove the camera-preset recall from each scene, so the camera isn't moved twice.
+2. Turn on AppleScript in Ecamm › Preferences › Remote Control. The first time PTZ Flow switches a scene, macOS asks "PTZ Flow wants to control Ecamm Live". Click **Allow**.
+3. In PTZ Flow, give each move the matching Ecamm scene name, spelled exactly as it is in Ecamm.
+
+**Without the plugin**, any tool that can open a URL works. For example, install **Web Requests** (by Adrian Mullings) from the Stream Deck Marketplace, drag its **HTTP** action onto a key, and set it to `GET http://127.0.0.1:7350/scene/Sermon` (write spaces as `%20`). Remove the old Ecamm scene action from those keys; PTZ Flow switches the Ecamm scene itself.
 
 PTZ Flow has to be running. To check that it's listening, open `http://127.0.0.1:7350/status` in a browser on that Mac.
 
@@ -72,6 +76,9 @@ PTZ Flow has to be running. To check that it's listening, open `http://127.0.0.1
 | `/stop` | hold the camera where it is |
 | `/focus` | focus once on the current shot (One Push) and hold it |
 | `/status` | JSON status |
+| `/state` | full JSON state for the Stream Deck plugin (scenes, presets, moves, what's live) |
+| `/thumbnail/<move id>` | a move's end-point picture (JPEG) |
+| `/jog/<pan>/<tilt>/<zoom>`, `/jog/stop` | joystick speed, each -1 to 1; stops by itself after 0.4 s without a new one |
 
 ## Updating
 
@@ -84,7 +91,7 @@ There's no Apple Developer account yet, so updates are manual but easy:
 
 1. Bump `AppVersion.current` in `Sources/PTZFlowCore/AppVersion.swift`.
 2. Merge to `main`, then publish a GitHub release tagged `v<version>`, e.g. `v0.2.0`.
-3. The **Release** workflow builds `PTZ-Flow-<version>.zip` and attaches it to the release.
+3. The **Release** workflow builds `PTZ-Flow-<version>.zip` and the Stream Deck plugin, and attaches both to the release.
 
 ## Layout
 
@@ -92,7 +99,8 @@ There's no Apple Developer account yet, so updates are manual but easy:
 Sources/PTZFlowCore/   camera protocol, motion math, update checks, control server (unit-tested)
 Sources/PTZFlow/       SwiftUI app
 Tests/                 XCTest
-scripts/               build and local-update scripts
+scripts/               build and local-update scripts (app and Stream Deck plugin)
+stream-deck/           Stream Deck plugin (Elgato Node.js SDK, TypeScript)
 site/                  static mockup + notes (Vercel)
-docs/                  research notes
+docs/                  research notes, Stream Deck plugin guide
 ```

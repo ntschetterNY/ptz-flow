@@ -1,0 +1,16 @@
+/* Property inspector styling, close to Stream Deck's own (dark, compact). */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 8px 10px 12px; background: #2d2d2d; color: #d8d8d8;
+  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+.row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.row > label { flex: 0 0 82px; text-align: right; color: #9a9a9a; }
+.row > .field { flex: 1; min-width: 0; }
+select, input[type="text"] { width: 100%; height: 26px; padding: 0 6px; border: 1px solid #4a4a4a; border-radius: 4px;
+  background: #3d3d3d; color: #e6e6e6; font: inherit; }
+select:focus, input:focus { outline: none; border-color: #2f7cf6; }
+.hint { margin: 4px 0 0 90px; color: #8a8a8a; font-size: 11px; }
+.status { margin: 2px 0 8px 90px; font-size: 11px; color: #8a8a8a; }
+.status.ok::before { content: "● "; color: #30a46c; }
+.status.off::before { content: "● "; color: #e5484d; }
+[hidden] { display: none !important; }
