@@ -1,6 +1,6 @@
 # Stream Deck plugin
 
-PTZ Flow has its own Stream Deck plugin. Instead of typing URLs into a Web Requests key, you drag a **PTZ Flow** action onto a key and pick the scene or preset from a list. The keys show what's happening live, and on a Stream Deck + the dials pan, tilt and zoom the camera smoothly.
+PTZ Flow has its own Stream Deck plugin. Instead of typing URLs into a Web Requests key, you drag a **PTZ Flow** action onto a key and pick the scene or preset from a list. The keys show what's happening live. **Hold to Move** keys pan, tilt and zoom the camera smoothly on any Stream Deck, and on a Stream Deck + the dials do the same.
 
 The plugin talks to PTZ Flow on the same Mac (`127.0.0.1:7350`), so **Stream Deck and PTZ Flow must run on the same computer**, and PTZ Flow must be open. It needs **PTZ Flow 0.6.0 or later** and **Stream Deck 7.1 or later**.
 
@@ -23,6 +23,7 @@ No Elgato account or Marketplace approval is needed. To update, double-click a n
 | **Stop** | Holds the camera where it is | Turns red while something is moving |
 | **Refocus** | Focuses once on the current shot and holds it | The focus mode |
 | **Camera Power** | Turn On (wake, then go to the Turn On shot) or Turn Off (park, then standby) | "Waking camera…" etc. while it works, and whether the camera is on |
+| **Hold to Move** | Hold to pan left/right, tilt up/down or zoom in/out (Fine, Normal or Fast). The camera eases in and glides to a stop when you let go. Hold two together to move diagonally | Amber while held |
 | **Pan / Tilt / Zoom Dial** (Stream Deck + only) | Turn to move; press to switch between pan, tilt and zoom; tap the screen to stop | The axis and current speed |
 
 When PTZ Flow isn't running, the keys go grey and say *Offline*. Pressing one then shows Stream Deck's warning triangle.
@@ -39,6 +40,8 @@ The lists fill in only while PTZ Flow is running. The top of the panel says *PTZ
 
 ### Dials (Stream Deck +)
 
+This section only applies to the Stream Deck +. On other models, use **Hold to Move** keys.
+
 Put the **Pan / Tilt / Zoom Dial** action on one, two or three dials, and set each one's axis (or press the dial to step through pan, tilt and zoom).
 
 - Turn slowly for a slow, fine creep, and faster for a faster move. Let go and the camera glides to a stop instead of halting.
@@ -47,15 +50,29 @@ Put the **Pan / Tilt / Zoom Dial** action on one, two or three dials, and set ea
 - Tap the touch screen above a dial to stop the camera.
 - If Stream Deck quits while a dial is turning, PTZ Flow stops the camera by itself within half a second.
 
-## Suggested layout (15-key Stream Deck)
+## Suggested layout (15-key Stream Deck, 5 x 3)
+
+Two pages: the service page you use every week, and a **Camera** folder with manual controls. To make the folder, drag **Create Folder** (in the action list under *Stream Deck › Navigation*) onto a key, then double-click it to fill it. Stream Deck puts a Back key in its top-left corner.
+
+**Service page**
 
 | | | | | |
 | --- | --- | --- | --- | --- |
 | Scene: Walk-in | Scene: Worship | Scene: Sermon | Scene: Prayer | Scene: Slides |
 | Preset 1 | Preset 2 | Preset 3 | Preset 4 | AI Tracking |
-| Camera Power: On | Camera Power: Off | Refocus | | Stop |
+| Camera Power: On | Camera Power: Off | Refocus | 📁 Camera | Stop |
 
-Keep **Stop** in the same corner on every page so it's easy to find.
+**Camera folder** (arrows around Stop, like a joystick)
+
+| | | | | |
+| --- | --- | --- | --- | --- |
+| ‹ Back | Hold to Move: Tilt up, Fine | Hold to Move: Tilt up | | Hold to Move: Zoom in |
+| Refocus | Hold to Move: Pan left | Stop | Hold to Move: Pan right | AI Tracking |
+| | Hold to Move: Tilt down, Fine | Hold to Move: Tilt down | | Hold to Move: Zoom out |
+
+Swap in your own scene names, and use the Fine keys for small framing touch-ups while live. Keep **Stop** in the same place on both pages so it's easy to find.
+
+**Sharing the layout.** Once it's set up, you can save it as a file: Stream Deck › Settings › Profiles, right-click the profile, **Export**. Double-clicking that `.streamDeckProfile` on another Mac imports it. It can also be bundled into the plugin so it installs with it.
 
 ## Coming from Web Requests keys
 
@@ -94,7 +111,7 @@ These routes were added in 0.6.0 alongside the existing ones (`/scene`, `/preset
 | --- | --- |
 | `/state` | JSON: version, camera connected, running move and its progress, last move, live scene, tracking, power status, focus mode, every known scene, and every move (with its preset number and whether it has a picture) |
 | `/thumbnail/<move id>` | The move's end-point picture (JPEG) |
-| `/jog/<pan>/<tilt>/<zoom>` | Joystick speed, each -1 to 1. The plugin repeats it about every 80 ms while a dial turns. PTZ Flow stops the camera if no new one arrives for 0.4 s |
+| `/jog/<pan>/<tilt>/<zoom>` | Joystick speed, each -1 to 1. The plugin repeats it about every 80 ms while a dial turns or a Hold to Move key is held. PTZ Flow stops the camera if no new one arrives for 0.4 s |
 | `/jog/stop` | Stop jogging now |
 
 The plugin checks `/state` twice a second while any PTZ Flow key is on screen, and every two seconds while PTZ Flow is closed.

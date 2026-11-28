@@ -1,7 +1,10 @@
-import { action, type KeyDownEvent } from "@elgato/streamdeck";
+import { action, type KeyDownEvent, type KeyUpEvent, type WillDisappearEvent } from "@elgato/streamdeck";
+
+import type { Axis } from "../jog";
+import { mixer } from "../mixer";
 
 import { ptzState, send, type PTZState } from "../ptzflow";
-import { COLORS, iconKey, type Look, shotKey, textKey } from "../render";
+import { COLORS, type Icon, iconKey, type Look, shotKey, textKey } from "../render";
 import { LiveAction } from "./base";
 
 const UUID = "io.github.ntschetterny.ptzflow";
@@ -151,5 +154,55 @@ export class PowerAction extends LiveAction<PowerSettings> {
 
 	override async onKeyDown(ev: KeyDownEvent<PowerSettings>): Promise<void> {
 		await this.command(ev.action, send("power", ev.payload.settings.mode ?? "on"));
+	}
+}
+
+// MARK: Nudge (hold to move)
+
+type Direction = "left" | "right" | "up" | "down" | "in" | "out";
+type NudgeSettings = { direction?: Direction; speed?: "fine" | "normal" | "fast" };
+
+const NUDGE: Record<Direction, { axis: Axis; sign: number; icon: Icon; label: string }> = {
+	left: { axis: "pan", sign: -1, icon: "left", label: "Pan left" },
+	right: { axis: "pan", sign: 1, icon: "right", label: "Pan right" },
+	up: { axis: "tilt", sign: 1, icon: "up", label: "Tilt up" },
+	down: { axis: "tilt", sign: -1, icon: "down", label: "Tilt down" },
+	in: { axis: "zoom", sign: 1, icon: "zoomin", label: "Zoom in" },
+	out: { axis: "zoom", sign: -1, icon: "zoomout", label: "Zoom out" },
+};
+/** Joystick amount for each speed. PTZ Flow's joystick curve makes low values a fine creep. */
+const NUDGE_SPEED = { fine: 0.35, normal: 0.6, fast: 1 } as const;
+
+/** Hold to pan, tilt or zoom; the camera eases in, and glides to a stop when you let go. For Stream Decks without dials. */
+@action({ UUID: `${UUID}.nudge` })
+export class NudgeAction extends LiveAction<NudgeSettings> {
+	#held = new Set<string>();
+
+	protected draw(settings: NudgeSettings, state: PTZState | null, id?: string): string {
+		const n = NUDGE[settings.direction ?? "left"];
+		if (!state) return iconKey({ icon: n.icon, label: n.label, look: "offline" });
+		const held = !!id && this.#held.has(id);
+		return iconKey({ icon: n.icon, label: n.label, look: held ? "running" : "idle", accent: held ? COLORS.running : undefined, sub: settings.speed && settings.speed !== "normal" ? settings.speed : undefined });
+	}
+
+	override async onKeyDown(ev: KeyDownEvent<NudgeSettings>): Promise<void> {
+		const { direction = "left", speed = "normal" } = ev.payload.settings;
+		const n = NUDGE[direction];
+		if (!ptzState.current) return ev.action.showAlert();
+		this.#held.add(ev.action.id);
+		mixer.hold(n.axis, n.sign * NUDGE_SPEED[speed]);
+		await this.redraw(ev.action);
+	}
+
+	override async onKeyUp(ev: KeyUpEvent<NudgeSettings>): Promise<void> {
+		this.#held.delete(ev.action.id);
+		mixer.release(NUDGE[ev.payload.settings.direction ?? "left"].axis);
+		await this.redraw(ev.action);
+	}
+
+	override onWillDisappear(ev: WillDisappearEvent<NudgeSettings>): void {
+		// Switching pages mid-press never leaves the camera moving.
+		if (this.#held.delete(ev.action.id)) mixer.release(NUDGE[ev.payload.settings.direction ?? "left"].axis);
+		super.onWillDisappear(ev);
 	}
 }

@@ -21,7 +21,7 @@ export abstract class LiveAction<T extends JsonObject> extends SingletonAction<T
 	#unsubscribe: (() => void) | undefined;
 
 	/** Returns the key's SVG for these settings and this state (`null` state: PTZ Flow isn't running). */
-	protected abstract draw(settings: T, state: PTZState | null): Promise<string> | string;
+	protected abstract draw(settings: T, state: PTZState | null, id?: string): Promise<string> | string;
 
 	override onWillAppear(ev: WillAppearEvent<T>): void {
 		this.#settings.set(ev.action.id, ev.payload.settings);
@@ -59,7 +59,7 @@ export abstract class LiveAction<T extends JsonObject> extends SingletonAction<T
 	protected async redraw(action: Action<T>): Promise<void> {
 		if (!action.isKey()) return;
 		try {
-			const image = toDataURL(await this.draw(this.settingsFor(action.id), ptzState.current));
+			const image = toDataURL(await this.draw(this.settingsFor(action.id), ptzState.current, action.id));
 			if (this.#lastImage.get(action.id) === image) return;
 			this.#lastImage.set(action.id, image);
 			await action.setImage(image);

@@ -53,7 +53,7 @@ The left side is split: four **preset tiles** on top (each shows a picture of wh
 
 ### Stream Deck setup (Stream Deck → PTZ Flow → Ecamm + camera)
 
-**Recommended: the PTZ Flow Stream Deck plugin.** Double-click `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin` from a release (or build it with `scripts/build-stream-deck-plugin.sh`). You get scene, preset, move, tracking, stop, refocus and camera-power keys with dropdowns of your real scenes and presets, keys that light up for the live scene and running preset, and smooth pan/tilt/zoom on Stream Deck + dials. See [docs/STREAM-DECK.md](docs/STREAM-DECK.md).
+**Recommended: the PTZ Flow Stream Deck plugin.** Double-click `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin` from a release (or build it with `scripts/build-stream-deck-plugin.sh`). You get scene, preset, move, tracking, stop, refocus and camera-power keys with dropdowns of your real scenes and presets, keys that light up for the live scene and running preset, and smooth hold-to-move pan/tilt/zoom keys (or Stream Deck + dials). See [docs/STREAM-DECK.md](docs/STREAM-DECK.md).
 
 Either way, also:
 

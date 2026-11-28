@@ -20,6 +20,7 @@ const actions = {
 	stop: { list: "stop", key: r.iconKey({ icon: "stop", label: "Stop", look: "idle" }) },
 	focus: { list: "focus", key: r.iconKey({ icon: "focus", label: "Refocus", look: "idle" }) },
 	power: { list: "power", key: r.iconKey({ icon: "power", label: "Camera", look: "idle" }) },
+	nudge: { list: "right", key: r.iconKey({ icon: "right", label: "Pan right", look: "idle" }) },
 	dial: { list: "dial", key: r.iconKey({ icon: "dial", label: "PTZ", look: "idle" }) },
 };
 for (const [name, a] of Object.entries(actions)) {

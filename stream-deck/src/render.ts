@@ -141,7 +141,7 @@ export function iconKey(opts: { icon: Icon; label: string; look: Look; accent?: 
 	);
 }
 
-export type Icon = "stop" | "focus" | "track" | "power" | "camera" | "dial" | "scene" | "preset" | "move";
+export type Icon = "stop" | "focus" | "track" | "power" | "camera" | "dial" | "scene" | "preset" | "move" | "left" | "right" | "up" | "down" | "zoomin" | "zoomout";
 
 // Each icon is drawn around (0, 0), about 64 px across.
 const ICONS: Record<Icon, (c: string) => string> = {
@@ -164,6 +164,16 @@ const ICONS: Record<Icon, (c: string) => string> = {
 		`<rect x="-30" y="4" width="26" height="26" rx="5" fill="none" stroke="${c}" stroke-width="5"/><rect x="4" y="4" width="26" height="26" rx="5" fill="none" stroke="${c}" stroke-width="5"/>`,
 	move: (c) =>
 		`<path d="M-30 18 C-12 -22 12 -22 30 18" fill="none" stroke="${c}" stroke-width="6" stroke-linecap="round" stroke-dasharray="1 11"/><circle cx="-30" cy="18" r="7" fill="${c}"/><path d="M20 4 L34 20 L14 24 Z" fill="${c}"/>`,
+	left: (c) => `<path d="M-28 0 L4 -28 V-12 H28 V12 H4 V28 Z" fill="${c}" transform="rotate(0)"/>`,
+	right: (c) => `<path d="M-28 0 L4 -28 V-12 H28 V12 H4 V28 Z" fill="${c}" transform="rotate(180)"/>`,
+	up: (c) => `<path d="M-28 0 L4 -28 V-12 H28 V12 H4 V28 Z" fill="${c}" transform="rotate(90)"/>`,
+	down: (c) => `<path d="M-28 0 L4 -28 V-12 H28 V12 H4 V28 Z" fill="${c}" transform="rotate(270)"/>`,
+	zoomin: (c) =>
+		`<circle cx="-6" cy="-6" r="22" fill="none" stroke="${c}" stroke-width="6"/><line x1="10" y1="10" x2="28" y2="28" stroke="${c}" stroke-width="8" stroke-linecap="round"/>` +
+		`<path d="M-17 -6 H5 M-6 -17 V5" stroke="${c}" stroke-width="6" stroke-linecap="round"/>`,
+	zoomout: (c) =>
+		`<circle cx="-6" cy="-6" r="22" fill="none" stroke="${c}" stroke-width="6"/><line x1="10" y1="10" x2="28" y2="28" stroke="${c}" stroke-width="8" stroke-linecap="round"/>` +
+		`<path d="M-17 -6 H5" stroke="${c}" stroke-width="6" stroke-linecap="round"/>`,
 	dial: (c) =>
 		`<circle cx="0" cy="0" r="26" fill="none" stroke="${c}" stroke-width="6"/><line x1="0" y1="-4" x2="0" y2="-20" stroke="${c}" stroke-width="6" stroke-linecap="round"/>`,
 };
