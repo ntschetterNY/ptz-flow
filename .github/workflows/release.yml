@@ -1,6 +1,6 @@
 name: Release
 
-# Publish a GitHub release with a tag like v0.2.0. This builds the app and attaches the zip.
+# Publish a GitHub release with a tag like v0.2.0. This builds the app and the Stream Deck plugin and attaches both.
 # Installed copies of PTZ Flow see the new release and show a notice with a link to it.
 on:
   release:
@@ -18,7 +18,15 @@ jobs:
         run: swift test
       - name: Build app
         run: scripts/build-app.sh "${{ github.event.release.tag_name }}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build Stream Deck plugin
+        run: scripts/build-stream-deck-plugin.sh "${{ github.event.release.tag_name }}"
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" build/PTZ-Flow-*.zip --clobber
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" build/PTZ-Flow-*.zip --clobber
+          cp build/io.github.ntschetterny.ptzflow.streamDeckPlugin "build/PTZ-Flow-Stream-Deck-${{ github.event.release.tag_name }}.streamDeckPlugin"
+          gh release upload "${{ github.event.release.tag_name }}" "build/PTZ-Flow-Stream-Deck-${{ github.event.release.tag_name }}.streamDeckPlugin" --clobber

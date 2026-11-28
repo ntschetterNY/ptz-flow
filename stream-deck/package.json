@@ -1,0 +1,33 @@
+{
+  "name": "ptz-flow-stream-deck",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Stream Deck plugin for PTZ Flow: scene and preset keys with live state, and Stream Deck + dials for pan, tilt and zoom.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "rollup -c",
+    "watch": "rollup -c -w --watch.onEnd=\"streamdeck restart io.github.ntschetterny.ptzflow\"",
+    "icons": "node --experimental-strip-types scripts/render-icons.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "validate": "streamdeck validate io.github.ntschetterny.ptzflow.sdPlugin",
+    "pack": "npm run build && streamdeck pack io.github.ntschetterny.ptzflow.sdPlugin --output ../build --force --no-update-check"
+  },
+  "devDependencies": {
+    "@elgato/cli": "1.10.5",
+    "@rollup/plugin-commonjs": "^29.0.2",
+    "@rollup/plugin-node-resolve": "^15.2.2",
+    "@rollup/plugin-terser": "^1.0.0",
+    "@rollup/plugin-typescript": "^12.1.0",
+    "@tsconfig/node20": "^20.1.2",
+    "@types/node": "~24.1.0",
+    "rollup": "^4.0.2",
+    "tslib": "^2.6.2",
+    "typescript": "^5.2.2"
+  },
+  "dependencies": {
+    "@elgato/streamdeck": "3.0.6",
+    "@elgato/utils": "0.7.0"
+  }
+}

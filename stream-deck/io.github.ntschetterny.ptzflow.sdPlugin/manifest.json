@@ -1,0 +1,178 @@
+{
+	"$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+	"Name": "PTZ Flow",
+	"Version": "0.6.0.0",
+	"Author": "PTZ Flow",
+	"Description": "Smooth PTZ camera moves from PTZ Flow: Ecamm scene and preset keys that light up when live, AI tracking, and Stream Deck + dials for pan, tilt and zoom.",
+	"URL": "https://github.com/ntschetterNY/ptz-flow",
+	"SupportURL": "https://github.com/ntschetterNY/ptz-flow/blob/main/docs/STREAM-DECK.md",
+	"Category": "PTZ Flow",
+	"CategoryIcon": "imgs/plugin/category",
+	"Icon": "imgs/plugin/icon",
+	"CodePath": "bin/plugin.js",
+	"SDKVersion": 3,
+	"Software": {
+		"MinimumVersion": "7.1"
+	},
+	"OS": [
+		{
+			"Platform": "mac",
+			"MinimumVersion": "14"
+		}
+	],
+	"Nodejs": {
+		"Version": "24",
+		"Debug": "disabled"
+	},
+	"UUID": "io.github.ntschetterny.ptzflow",
+	"Actions": [
+		{
+			"Name": "Ecamm Scene",
+			"UUID": "io.github.ntschetterny.ptzflow.scene",
+			"Icon": "imgs/actions/scene",
+			"Tooltip": "Switch Ecamm to a scene and glide the camera to its shot. Lights up red while the scene is live.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/scene-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true,
+			"PropertyInspectorPath": "ui/scene.html"
+		},
+		{
+			"Name": "Preset",
+			"UUID": "io.github.ntschetterny.ptzflow.preset",
+			"Icon": "imgs/actions/preset",
+			"Tooltip": "Recall preset 1 to 4, with its end-point picture. Amber while gliding, green when there.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/preset-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true,
+			"PropertyInspectorPath": "ui/preset.html"
+		},
+		{
+			"Name": "Move",
+			"UUID": "io.github.ntschetterny.ptzflow.move",
+			"Icon": "imgs/actions/move",
+			"Tooltip": "Run any saved PTZ Flow move (doesn't change the Ecamm scene).",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/move-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true,
+			"PropertyInspectorPath": "ui/move.html"
+		},
+		{
+			"Name": "AI Tracking",
+			"UUID": "io.github.ntschetterny.ptzflow.tracking",
+			"Icon": "imgs/actions/tracking",
+			"Tooltip": "Turn AI tracking on or off. Blue while following.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/tracking-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true,
+			"PropertyInspectorPath": "ui/tracking.html"
+		},
+		{
+			"Name": "Stop",
+			"UUID": "io.github.ntschetterny.ptzflow.stop",
+			"Icon": "imgs/actions/stop",
+			"Tooltip": "Hold the camera where it is.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/stop-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true
+		},
+		{
+			"Name": "Refocus",
+			"UUID": "io.github.ntschetterny.ptzflow.focus",
+			"Icon": "imgs/actions/focus",
+			"Tooltip": "Focus once on the current shot, then hold it.",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/focus-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true
+		},
+		{
+			"Name": "Camera Power",
+			"UUID": "io.github.ntschetterny.ptzflow.power",
+			"Icon": "imgs/actions/power",
+			"Tooltip": "Turn the camera on (then go to the Turn On shot) or off (park, then standby).",
+			"Controllers": [
+				"Keypad"
+			],
+			"States": [
+				{
+					"Image": "imgs/actions/power-key",
+					"ShowTitle": false
+				}
+			],
+			"UserTitleEnabled": false,
+			"SupportedInMultiActions": true,
+			"PropertyInspectorPath": "ui/power.html"
+		},
+		{
+			"Name": "Pan / Tilt / Zoom Dial",
+			"UUID": "io.github.ntschetterny.ptzflow.ptz",
+			"Icon": "imgs/actions/dial",
+			"Tooltip": "Stream Deck +: turn to pan, tilt or zoom smoothly. Press to switch axis, tap the screen to stop.",
+			"Controllers": [
+				"Encoder"
+			],
+			"PropertyInspectorPath": "ui/dial.html",
+			"Encoder": {
+				"layout": "$B1",
+				"TriggerDescription": {
+					"Rotate": "Pan / tilt / zoom",
+					"Push": "Switch axis",
+					"Touch": "Stop camera"
+				}
+			},
+			"States": [
+				{
+					"Image": "imgs/actions/dial-key"
+				}
+			],
+			"SupportedInMultiActions": false
+		}
+	]
+}

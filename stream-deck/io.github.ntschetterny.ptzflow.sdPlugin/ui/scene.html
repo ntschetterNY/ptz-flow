@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<title>Ecamm Scene</title>
+	<link rel="stylesheet" href="pi.css" />
+	<script src="pi.js"></script>
+</head>
+<body>
+	<div class="status" id="status">Looking for PTZ Flow…</div>
+	<div class="row"><label>Scene</label><div class="field"><select data-setting="scene" data-source="scenes" data-custom></select></div></div>
+	<div class="row"><label></label><div class="field"><input type="text" data-custom-for="scene" placeholder="Scene name, exactly as in Ecamm" hidden /></div></div>
+	<p class="hint">Switches Ecamm to this scene and glides the camera to the move mapped to it in PTZ Flow. The key turns red while the scene is live.</p>
+</body>
+</html>
