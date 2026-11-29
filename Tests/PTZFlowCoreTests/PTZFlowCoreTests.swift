@@ -196,7 +196,7 @@ final class SilkTests: XCTestCase {
         var last = 0
         for _ in 0..<40 {
             let cmd = shaper.shape(MotionMath.Velocity(pan: 255, tilt: 0, zoom: 0), dt: 0.05)
-            XCTAssertLessThanOrEqual(abs(cmd.panStep - last), 23) // 420 steps/s * 0.05 s, +1 for rounding
+            XCTAssertLessThanOrEqual(abs(cmd.panStep - last), 51) // 1000 steps/s * 0.05 s, +1 for rounding
             last = cmd.panStep
         }
         XCTAssertEqual(last, 255)
@@ -221,7 +221,7 @@ final class SilkTests: XCTestCase {
         let move = Move(id: "t", name: "t", end: Pose(pan: 400, tilt: -150, zoom: 0), duration: 3, easing: .silk)
         let outcome = await engine.perform(move)
         XCTAssertEqual(outcome, .arrived)
-        XCTAssertTrue(MotionMath.isOnTarget(cam.pose, move.end, tolerance: 4), "\(cam.pose)") // within 4 units is left alone (no visible nudge)
+        XCTAssertTrue(MotionMath.isOnTarget(cam.pose, move.end, tolerance: c.settleTolerance), "\(cam.pose)") // this close is left alone (no visible nudge)
         // No speed change bigger than the acceleration limit allows.
         let maxJump = zip(cam.glideSpeeds, cam.glideSpeeds.dropFirst()).map { abs($0 - $1) }.max() ?? 0
         XCTAssertLessThanOrEqual(maxJump, Int(c.panTiltAcceleration / c.tickRate) + 2)
@@ -363,7 +363,7 @@ final class LandingTests: XCTestCase {
         let move = Move(id: "t", name: "t", end: Pose(pan: -600, tilt: 220, zoom: 3000), duration: 1.5, easing: .silk)
         let outcome = await engine.perform(move)
         XCTAssertEqual(outcome, .arrived)
-        XCTAssertTrue(MotionMath.isOnTarget(cam.pose, move.end, tolerance: 4), "\(cam.pose)") // within 4 units is left alone (no visible nudge)
+        XCTAssertTrue(MotionMath.isOnTarget(cam.pose, move.end, tolerance: c.settleTolerance), "\(cam.pose)") // this close is left alone (no visible nudge)
         // And it learned that the camera is faster than assumed.
         XCTAssertGreaterThan(engine.calibration.panUnitsPerSecondPerStep, MotionCalibration().panUnitsPerSecondPerStep)
     }
@@ -504,11 +504,67 @@ final class NDITests: XCTestCase {
     }
 }
 
+final class SpeedAndFocusTests: XCTestCase {
+    func testSwiftCurveStartsAndEndsAtRestAndPeaksLowerThanSilk() {
+        XCTAssertEqual(Easing.swift.value(0), 0, accuracy: 1e-12)
+        XCTAssertEqual(Easing.swift.value(1), 1, accuracy: 1e-12)
+        XCTAssertLessThan(abs(Easing.swift.slope(0)), 0.01)
+        XCTAssertLessThan(abs(Easing.swift.slope(1)), 0.01)
+        let peak = { (e: Easing) in (0...100).map { e.slope(Double($0) / 100) }.max() ?? 0 }
+        XCTAssertLessThan(peak(.swift), 1.5)
+        XCTAssertGreaterThan(peak(.silk), 2)
+        // No long crawl: by 90% of the time it is ~99% of the way there... but still easing in.
+        XCTAssertGreaterThan(Easing.swift.value(0.9), 0.98)
+    }
+
+    func testDithererNeverPulsesAtTheEndOfAMove() {
+        var d = StepDitherer(limit: 255)
+        // A speed that tails off from 3 steps to nothing, like the last moments of a glide.
+        let out = stride(from: 3.0, through: 0, by: -0.05).map { d.next($0) }
+        // Once it has stopped it stays stopped: no 0, 1, 0, 1 start-stop.
+        if let firstZero = out.firstIndex(of: 0) {
+            XCTAssertTrue(out[firstZero...].allSatisfy { $0 == 0 }, "\(out)")
+        }
+        XCTAssertTrue(out.allSatisfy { $0 >= 0 })
+    }
+
+    func testOldCalibrationKeepsLearnedSpeedsButTakesNewLimits() throws {
+        let json = #"{"panUnitsPerSecondPerStep":7.5,"tiltUnitsPerSecondPerStep":5,"zoomUnitsPerSecondPerStep":310,"correctionGain":1,"panTiltDeadband":6,"zoomDeadband":40,"maxPanTiltCorrection":240,"maxZoomCorrection":900,"panTiltAcceleration":420,"zoomAcceleration":24,"latency":0.08,"landingSpeed":4,"blindSpeed":10,"landingTimeout":12,"tickRate":20}"#
+        let old = try JSONDecoder().decode(MotionCalibration.self, from: Data(json.utf8))
+        XCTAssertEqual(old.profile, 1)
+        let up = old.upgraded()
+        XCTAssertEqual(up.panUnitsPerSecondPerStep, 7.5)
+        XCTAssertEqual(up.zoomUnitsPerSecondPerStep, 310)
+        XCTAssertEqual(up.panTiltAcceleration, MotionCalibration().panTiltAcceleration)
+        XCTAssertEqual(up.profile, MotionCalibration.currentProfile)
+        // A current save is left exactly as it is.
+        var tuned = MotionCalibration()
+        tuned.panTiltAcceleration = 777
+        let again = try JSONDecoder().decode(MotionCalibration.self, from: JSONEncoder().encode(tuned))
+        XCTAssertEqual(again.upgraded(), tuned)
+    }
+
+    func testFocusBytes() {
+        XCTAssertEqual(VISCA.focusDirect(0x1234), [0x81, 0x01, 0x04, 0x48, 0x01, 0x02, 0x03, 0x04, 0xFF])
+        XCTAssertEqual(VISCA.focusDrive(speed: 2), [0x81, 0x01, 0x04, 0x08, 0x22, 0xFF])
+        XCTAssertEqual(VISCA.focusDrive(speed: -3), [0x81, 0x01, 0x04, 0x08, 0x33, 0xFF])
+        XCTAssertEqual(VISCA.focusDrive(speed: 0), [0x81, 0x01, 0x04, 0x08, 0x00, 0xFF])
+        XCTAssertEqual(VISCA.parseFocus([0x90, 0x50, 0x0A, 0x0B, 0x0C, 0x0D, 0xFF]), 0xABCD)
+    }
+
+    func testMoveRemembersFocus() throws {
+        let m = Move(id: "s", name: "Sermon", end: .home, duration: 3, easing: .swift, focus: 4321)
+        let back = try JSONDecoder().decode(Move.self, from: JSONEncoder().encode(m))
+        XCTAssertEqual(back.focus, 4321)
+    }
+}
+
 final class MoveDecodingTests: XCTestCase {
     func testOldSavedMovesStillLoad() throws {
         let json = #"[{"id":"a","name":"A","end":{"pan":1,"tilt":2,"zoom":3},"duration":4,"easing":"gentle"}]"#
         let moves = try JSONDecoder().decode([Move].self, from: Data(json.utf8))
         XCTAssertEqual(moves.first?.trackAfterArriving, false)
         XCTAssertEqual(moves.first?.easing, .gentle)
+        XCTAssertNil(moves.first?.focus)
     }
 }

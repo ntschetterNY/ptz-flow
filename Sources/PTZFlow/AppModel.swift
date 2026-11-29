@@ -121,10 +121,14 @@ final class AppModel: ObservableObject {
         progress = 0
         addLog("Going to “\(label)”")
         let focus = focusMode
+        let savedFocus = move.focus
+        let focusSent = FocusLatch()
         moveTask = Task { [weak self] in
             await self?.stopTracking(easeOut: true)
-            if focus != .manual { camera.setAutoFocus(false) } // hold focus during the move (no hunting mid-glide)
+            if focus != .manual || savedFocus != nil { camera.setAutoFocus(false) } // hold focus during the move (no hunting mid-glide)
             let outcome = await engine.perform(move) { p in
+                // A saved focus is pulled halfway through the move, while the picture is moving anyway.
+                if let f = savedFocus, p >= 0.5, focusSent.claim() { camera.setFocus(f) }
                 Task { @MainActor in self?.progress = p }
             }
             guard let self, !Task.isCancelled, outcome != .cancelled else { return }
@@ -139,8 +143,12 @@ final class AppModel: ObservableObject {
             case .cancelled:
                 break
             }
-            if move.trackAfterArriving { self.startTracking() }
-            if focus != .manual, !move.trackAfterArriving { await self.lockFocus(camera) }
+            if let f = savedFocus {
+                camera.setFocus(f) // again on arrival (also covers moves too short to pass halfway)
+                self.addLog("Focus set to the saved point for “\(label)”")
+            }
+            if move.trackAfterArriving { self.startTracking(keepFocus: savedFocus != nil) }
+            if focus != .manual, savedFocus == nil, !move.trackAfterArriving { await self.lockFocus(camera) }
             // Keep the preset's preview picture current (after focus has settled).
             if outcome == .arrived, let id = runningID, !move.trackAfterArriving {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -150,8 +158,9 @@ final class AppModel: ObservableObject {
     }
 
     static func loadCalibration() -> MotionCalibration {
-        UserDefaults.standard.data(forKey: "motionCalibration")
-            .flatMap { try? JSONDecoder().decode(MotionCalibration.self, from: $0) } ?? MotionCalibration()
+        // An older save keeps what it learned about the camera's speed but takes the newer, faster limits.
+        (UserDefaults.standard.data(forKey: "motionCalibration")
+            .flatMap { try? JSONDecoder().decode(MotionCalibration.self, from: $0) } ?? MotionCalibration()).upgraded()
     }
 
     func stop() {
@@ -217,6 +226,44 @@ final class AppModel: ObservableObject {
         try? await Task.sleep(nanoseconds: 1_500_000_000) // the lens takes about a second to find focus
     }
 
+    /// Turns the focus ring a little (the Nearer / Farther buttons). Switches to manual focus.
+    func nudgeFocus(farther: Bool) {
+        guard let camera else { return }
+        camera.driveFocus(farther ? 2 : -2)
+        Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            camera.driveFocus(0)
+        }
+    }
+
+    /// Saves the lens's current focus as this move's focus point.
+    func captureFocus(for moveID: String) {
+        guard let camera else {
+            addLog("Can't save focus: camera not connected")
+            return
+        }
+        Task {
+            var value: Int?
+            for _ in 0..<5 where value == nil { value = await camera.readFocus() }
+            guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return }
+            guard let value else {
+                addLog("Couldn't read the camera's focus, so it was NOT saved for “\(moves[i].name)”. Try again.")
+                return
+            }
+            moves[i].focus = value
+            saveMoves()
+            camera.setFocus(value) // hold it right here (manual focus)
+            addLog("Saved focus for “\(moves[i].name)” (\(value))")
+        }
+    }
+
+    func clearFocus(for moveID: String) {
+        guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return }
+        moves[i].focus = nil
+        saveMoves()
+        addLog("“\(moves[i].name)” is back to automatic focus on arrival")
+    }
+
     /// The "Refocus" button and /focus route.
     func refocus() {
         guard let camera else { return }
@@ -238,7 +285,7 @@ final class AppModel: ObservableObject {
             plain.duration = min(move.duration, 4)
             play(plain, label: move.name, runningID: move.id)
         } else if let start = move.start {
-            let toStart = Move(id: move.id, name: move.name, end: start, duration: 2.5, easing: .silk)
+            let toStart = Move(id: move.id, name: move.name, end: start, duration: 2, easing: .swift, focus: move.focus)
             play(toStart, label: "\(move.name) start", runningID: nil)
         }
     }
@@ -387,7 +434,9 @@ final class AppModel: ObservableObject {
                 self.addLog("Going to “\(target.name)” at full speed")
                 let outcome = await engine.rush(to: target.end)
                 self.addLog(outcome == .arrived ? "Ready: \(target.name)" : "Turn On: didn't quite reach “\(target.name)”")
-                if self.focusMode != .manual, let camera = self.camera { await self.lockFocus(camera) }
+                if let f = target.focus, let camera = self.camera {
+                    camera.setFocus(f)
+                } else if self.focusMode != .manual, let camera = self.camera { await self.lockFocus(camera) }
             } else {
                 self.addLog("Turn On: no Turn On shot chosen, so the camera stays where it started")
             }
@@ -432,7 +481,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startTracking() {
+    func startTracking(keepFocus: Bool = false) {
         guard let camera else {
             addLog("Can't track: camera not connected")
             return
@@ -450,7 +499,8 @@ final class AppModel: ObservableObject {
         stoppingTracking = false
         trackingEnabled = true
         video.analyse = true
-        if focusMode != .manual { camera.setAutoFocus(true) } // a moving subject needs continuous focus
+        // A moving subject needs continuous focus, unless this shot has its own saved focus point.
+        if focusMode != .manual, !keepFocus { camera.setAutoFocus(true) }
         addLog("AI tracking on")
         trackingTask = Task { [weak self] in
             let interval = 1.0 / 20
@@ -635,5 +685,18 @@ final class AppModel: ObservableObject {
         let time = Date().formatted(date: .omitted, time: .standard)
         log.insert("\(time)  \(text)", at: 0)
         if log.count > 50 { log.removeLast() }
+    }
+}
+
+/// Lets exactly one caller through, from any thread (used to send a saved focus once per move).
+final class FocusLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if used { return false }
+        used = true
+        return true
     }
 }

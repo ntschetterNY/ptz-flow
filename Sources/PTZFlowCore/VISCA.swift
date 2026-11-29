@@ -75,6 +75,17 @@ public enum VISCA {
     public static func focusMode(auto: Bool) -> [UInt8] { [0x81, 0x01, 0x04, 0x38, auto ? 0x02 : 0x03, 0xFF] }
     public static let onePushAutoFocus: [UInt8] = [0x81, 0x01, 0x04, 0x18, 0x01, 0xFF]
     public static let focusModeInquiry: [UInt8] = [0x81, 0x09, 0x04, 0x38, 0xFF]
+    /// Focus to an exact lens position (needs manual focus mode). `81 01 04 48 0p 0q 0r 0s FF`
+    public static func focusDirect(_ position: Int) -> [UInt8] {
+        [0x81, 0x01, 0x04, 0x48] + nibbles(clamp(position, 0, 0xFFFF)) + [0xFF]
+    }
+    public static let focusPositionInquiry: [UInt8] = [0x81, 0x09, 0x04, 0x48, 0xFF]
+    /// Variable focus drive: positive = far, negative = near, 0 = stop. Speed 0...7.
+    public static func focusDrive(speed: Int) -> [UInt8] {
+        if speed == 0 { return [0x81, 0x01, 0x04, 0x08, 0x00, 0xFF] }
+        let p = UInt8(clamp(abs(speed), 0, 7))
+        return [0x81, 0x01, 0x04, 0x08, (speed > 0 ? 0x20 : 0x30) | p, 0xFF]
+    }
 
     // MARK: Power
 
@@ -110,6 +121,9 @@ public enum VISCA {
         guard payload.count == 7, payload[1] == 0x50, payload[6] == 0xFF else { return nil }
         return Int(unsigned16(payload[2...5]))
     }
+
+    /// `90 50 0p 0q 0r 0s FF`, same layout as the zoom reply.
+    public static func parseFocus(_ payload: [UInt8]) -> Int? { parseZoom(payload) }
 
     // MARK: Helpers
 

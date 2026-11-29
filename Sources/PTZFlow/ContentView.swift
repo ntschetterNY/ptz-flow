@@ -217,7 +217,7 @@ struct MoveSettings: View {
 
             HStack {
                 Text("Time").font(.caption)
-                Slider(value: $move.duration, in: 1...30, step: 0.5, onEditingChanged: { editing in
+                Slider(value: $move.duration, in: 0.5...30, step: 0.5, onEditingChanged: { editing in
                     if !editing { model.saveMoves() }
                 })
                 Text("\(move.duration, specifier: "%.1f") s").font(.caption).monospacedDigit().frame(width: 40, alignment: .trailing)
@@ -237,6 +237,20 @@ struct MoveSettings: View {
             ))
             .font(.caption)
             .onSubmit { model.saveMoves() }
+
+            HStack {
+                Image(systemName: "camera.aperture").foregroundStyle(.secondary)
+                Text(move.focus == nil ? "Focus: automatic on arrival" : "Focus: saved point")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(move.focus == nil ? "Save focus" : "Re-save") { model.captureFocus(for: move.id) }
+                    .help("Get the shot sharp (Refocus now, or Nearer / Farther), then save. This move will go to exactly this focus every time.")
+                if move.focus != nil {
+                    Button("Clear") { model.clearFocus(for: move.id) }
+                }
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
 
             Toggle("Start AI tracking when it arrives", isOn: $move.trackAfterArriving)
                 .font(.caption)
@@ -365,6 +379,14 @@ struct SideColumn: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Button { model.refocus() } label: { Label("Refocus now", systemImage: "scope") }
                         .help("One Push focus on whatever is in the shot now (Stream Deck: /focus)")
+                    HStack {
+                        Button { model.nudgeFocus(farther: false) } label: { Label("Nearer", systemImage: "minus.magnifyingglass") }
+                        Button { model.nudgeFocus(farther: true) } label: { Label("Farther", systemImage: "plus.magnifyingglass") }
+                    }
+                    .help("Fine-tune focus by hand, then use Save focus on a move to keep it for that scene")
+                    Text("A move with a saved focus always goes to that exact focus instead.")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

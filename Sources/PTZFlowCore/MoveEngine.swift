@@ -2,8 +2,12 @@ import Foundation
 
 /// How camera speed steps relate to real movement, and how gently the motion loop is allowed to react.
 /// The unit conversions are GUESSES until measured on the real camera (drive at a known step for a known
-/// time, read the position back). The smoothing limits are taste: lower = silkier but slower to correct.
+/// time, read the position back); the app learns them as moves run. The other limits are taste.
 public struct MotionCalibration: Codable, Equatable, Sendable {
+    /// Which set of default limits this was saved with. When the defaults change (the app got faster or
+    /// smoother), an older saved calibration keeps what it has learned about the camera but takes the new limits.
+    public static let currentProfile = 2
+    public var profile: Int = MotionCalibration.currentProfile
     /// Pan position units per second, per extended speed step (0...255).
     public var panUnitsPerSecondPerStep: Double = 4
     /// Tilt position units per second, per extended speed step (0...255).
@@ -11,29 +15,70 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
     /// Zoom position units per second, per extended zoom speed step (0...15).
     public var zoomUnitsPerSecondPerStep: Double = 250
     /// How hard the loop corrects drift between where the camera is and where it should be (per second).
-    public var correctionGain: Double = 1.0
+    public var correctionGain: Double = 1.3
     /// Errors smaller than this are left alone, so the loop never "hunts" around the curve.
     public var panTiltDeadband: Double = 6
     public var zoomDeadband: Double = 40
     /// Corrections are capped so they nudge the move instead of fighting it (units per second).
-    public var maxPanTiltCorrection: Double = 240
-    public var maxZoomCorrection: Double = 900
-    /// How quickly a commanded speed may change (speed steps per second). This is the anti-jerk limit.
-    public var panTiltAcceleration: Double = 420
-    public var zoomAcceleration: Double = 24
+    public var maxPanTiltCorrection: Double = 600
+    public var maxZoomCorrection: Double = 2400
+    /// How quickly a commanded speed may change (speed steps per second). Full pan speed is reached in
+    /// about a quarter of a second, full zoom speed in about the same.
+    public var panTiltAcceleration: Double = 1000
+    public var zoomAcceleration: Double = 60
     /// Time between asking for the camera's position and getting it back, plus motor lag (seconds).
     /// The loop compares the reading with where the camera *should have been* that long ago.
     public var latency: Double = 0.08
     /// The final exact landing uses the camera's own absolute move at this speed (1 = slowest ... 24).
-    public var landingSpeed: Int = 4
+    public var landingSpeed: Int = 10
     /// Speed used when the camera's position can't be read and it is simply sent to the end point.
-    public var blindSpeed: Int = 10
+    public var blindSpeed: Int = 18
     /// How long the landing may take before giving up (seconds).
-    public var landingTimeout: Double = 12
+    public var landingTimeout: Double = 6
+    /// A glide that ends this close (pan/tilt units; zoom allows 8x) is left alone: no landing nudge at all.
+    public var settleTolerance: Int = 6
+    /// Keep pan, tilt and zoom at the same percentage of their journeys (an axis that gets ahead waits).
+    public var syncAxes: Bool = true
     /// Command rate in Hz.
     public var tickRate: Double = 20
 
     public init() {}
+
+    // A calibration saved by an older version is missing newer fields: fill them in instead of failing
+    // (failing would throw away what the app has learned about the camera).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MotionCalibration()
+        func v<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback }
+        profile = v(.profile, 1)
+        panUnitsPerSecondPerStep = v(.panUnitsPerSecondPerStep, d.panUnitsPerSecondPerStep)
+        tiltUnitsPerSecondPerStep = v(.tiltUnitsPerSecondPerStep, d.tiltUnitsPerSecondPerStep)
+        zoomUnitsPerSecondPerStep = v(.zoomUnitsPerSecondPerStep, d.zoomUnitsPerSecondPerStep)
+        correctionGain = v(.correctionGain, d.correctionGain)
+        panTiltDeadband = v(.panTiltDeadband, d.panTiltDeadband)
+        zoomDeadband = v(.zoomDeadband, d.zoomDeadband)
+        maxPanTiltCorrection = v(.maxPanTiltCorrection, d.maxPanTiltCorrection)
+        maxZoomCorrection = v(.maxZoomCorrection, d.maxZoomCorrection)
+        panTiltAcceleration = v(.panTiltAcceleration, d.panTiltAcceleration)
+        zoomAcceleration = v(.zoomAcceleration, d.zoomAcceleration)
+        latency = v(.latency, d.latency)
+        landingSpeed = v(.landingSpeed, d.landingSpeed)
+        blindSpeed = v(.blindSpeed, d.blindSpeed)
+        landingTimeout = v(.landingTimeout, d.landingTimeout)
+        settleTolerance = v(.settleTolerance, d.settleTolerance)
+        syncAxes = v(.syncAxes, d.syncAxes)
+        tickRate = v(.tickRate, d.tickRate)
+    }
+
+    /// An older saved calibration brought up to the current limits, keeping only the learned speed conversions.
+    public func upgraded() -> MotionCalibration {
+        guard profile < Self.currentProfile else { return self }
+        var out = MotionCalibration()
+        out.panUnitsPerSecondPerStep = panUnitsPerSecondPerStep
+        out.tiltUnitsPerSecondPerStep = tiltUnitsPerSecondPerStep
+        out.zoomUnitsPerSecondPerStep = zoomUnitsPerSecondPerStep
+        return out
+    }
 }
 
 /// Turns "where the camera should be now, and how fast it should be going" into speed steps.
@@ -82,7 +127,9 @@ public enum MotionMath {
         var fractions = [planned, planned, planned]
         var rates = [rate, rate, rate]
         var held = false
-        if let measured {
+        // Near the end every axis is almost there and the readings are mostly noise: holding then turns
+        // into a visible stop-start, so the last 20% just follows the curve.
+        if let measured, planned < 0.8 {
             let known = measured.compactMap { $0 }
             if let slowest = known.min() {
                 for i in 0..<3 {
@@ -156,7 +203,9 @@ public struct StepDitherer: Sendable {
 
     public mutating func next(_ v: Double) -> Int {
         guard v.isFinite else { residual = 0; lastOut = 0; return 0 }
-        if abs(v) < 0.05 { residual = 0; lastOut = 0; return 0 }
+        // Below this the axis simply stops. Anything slower than one step but above it runs at one step:
+        // alternating 0 and 1 ("pulsing") is what made the very end of a move judder.
+        if abs(v) < 0.3 { residual = 0; lastOut = 0; return 0 }
         // At normal speeds, hold the current step until the wanted speed has really moved on: flipping
         // between neighbouring steps every tick makes some heads stutter.
         if abs(v) >= 6 {
@@ -166,10 +215,10 @@ public struct StepDitherer: Sendable {
             return lastOut
         }
         let wanted = v + residual
-        let out = min(max(Int(wanted.rounded()), -limit), limit)
+        var out = min(max(Int(wanted.rounded()), -limit), limit)
+        // Never stop or reverse because of the carried fraction: stay at one step in the wanted direction.
+        if out == 0 || (out > 0) != (v > 0) { out = v > 0 ? 1 : -1 }
         residual = min(max(wanted - Double(out), -1), 1)
-        // Never reverse direction because of the carried fraction.
-        if (out > 0 && v < 0) || (out < 0 && v > 0) { residual = 0; lastOut = 0; return 0 }
         lastOut = out
         return out
     }
@@ -239,7 +288,7 @@ public final class MoveEngine: @unchecked Sendable {
             return .sentWithoutFeedback
         }
         if let start = move.start, !MotionMath.isClose(current, start, calibration: calibration) {
-            await glide(from: current, to: start, duration: Self.repositionTime(current, start), easing: .silk) { _ in }
+            await glide(from: current, to: start, duration: Self.repositionTime(current, start), easing: .swift) { _ in }
             if Task.isCancelled { camera.stopAll(); return .cancelled }
             current = await readPose() ?? start
         }
@@ -254,7 +303,7 @@ public final class MoveEngine: @unchecked Sendable {
 
     /// A smooth move from wherever the camera is to `pose` (used by "Go").
     @discardableResult
-    public func moveTo(_ pose: Pose, duration: Double? = nil, easing: Easing = .silk,
+    public func moveTo(_ pose: Pose, duration: Double? = nil, easing: Easing = .swift,
                        progress: @escaping @Sendable (Double) -> Void = { _ in }) async -> Outcome {
         var move = Move(id: "go", name: "Go", end: pose, duration: 0, easing: easing)
         if let current = await readPose() {
@@ -315,10 +364,10 @@ public final class MoveEngine: @unchecked Sendable {
         return Task.isCancelled ? .cancelled : .stoppedShort(last ?? pose)
     }
 
-    /// Off-air repositioning time: quick, but still eased. 1 to 3 seconds depending on distance.
+    /// Off-air repositioning time: quick, but still eased. 0.6 to 2 seconds depending on distance.
     static func repositionTime(_ a: Pose, _ b: Pose) -> Double {
-        let d = max(Double(abs(a.pan - b.pan)) / 1500, Double(abs(a.tilt - b.tilt)) / 900, Double(abs(a.zoom - b.zoom)) / 6000)
-        return min(max(1.0 + d, 1.0), 3.0)
+        let d = max(Double(abs(a.pan - b.pan)) / 3000, Double(abs(a.tilt - b.tilt)) / 1800, Double(abs(a.zoom - b.zoom)) / 12000)
+        return min(max(0.6 + d, 0.6), 2.0)
     }
 
     /// A position read that tolerates a dropped UDP reply.
@@ -357,7 +406,7 @@ public final class MoveEngine: @unchecked Sendable {
         defer { reader.cancel() }
         var lastUsed: Date?
         // How far (as a share of the whole move) one axis may run ahead of the slowest before it waits.
-        let lead = 0.04 + min(c.latency / max(duration, 0.5), 0.06)
+        let lead = 0.06 + min(c.latency / max(duration, 0.5), 0.06)
 
         while !Task.isCancelled {
             let elapsed = Date().timeIntervalSince(started)
@@ -367,10 +416,10 @@ public final class MoveEngine: @unchecked Sendable {
                 // The plan is finished; keep going briefly while a held or slow axis catches up, so the
                 // axes still arrive together rather than leaving the remainder to the landing.
                 let behind = latest.value.map { !MotionMath.isClose($0.pose, to, calibration: c) } ?? false
-                if !behind || elapsed > duration + 1.5 { break }
+                if !behind || elapsed > duration + 0.6 { break }
             }
             // Keep pan, tilt and zoom at the same percentage of their journeys, judged by the latest reading.
-            let along = latest.value.map { MotionMath.axisProgress(from: from, to: to, measured: $0.pose) }
+            let along = c.syncAxes ? latest.value.map { MotionMath.axisProgress(from: from, to: to, measured: $0.pose) } : nil
             let now = MotionMath.coordinated(from: from, to: to, duration: duration, easing: easing, progress: p,
                                              measured: along, lead: lead)
             var measured: Pose?
@@ -431,10 +480,10 @@ public final class MoveEngine: @unchecked Sendable {
             camera.moveAbsolute(to: target, speed: c.landingSpeed)
             return .sentWithoutFeedback
         }
-        if MotionMath.isOnTarget(last, target, tolerance: 4) { camera.stopAll(); return .arrived } // close enough: no visible nudge
+        if MotionMath.isOnTarget(last, target, tolerance: c.settleTolerance) { camera.stopAll(); return .arrived } // close enough: no visible nudge
         // Tiny errors finish gently; a bigger miss finishes briskly instead of creeping for seconds.
         let miss = max(abs(last.pan - target.pan), abs(last.tilt - target.tilt), abs(last.zoom - target.zoom) / 8)
-        camera.moveAbsolute(to: target, speed: min(c.landingSpeed + miss / 25, 16))
+        camera.moveAbsolute(to: target, speed: min(c.landingSpeed + miss / 10, 24))
         var still = 0
         let deadline = Date().addingTimeInterval(c.landingTimeout)
         while !Task.isCancelled, Date() < deadline {
@@ -443,10 +492,11 @@ public final class MoveEngine: @unchecked Sendable {
             if MotionMath.isOnTarget(p, target) { return .arrived }
             still = (p == last) ? still + 1 : 0
             last = p
-            if still >= 8 { // not moving for 0.8 s: ask once more, firmly
+            if still >= 5 { // not moving for half a second: ask once more, firmly
+                if MotionMath.isOnTarget(p, target, tolerance: c.settleTolerance) { return .arrived }
                 camera.moveAbsolute(to: target, speed: c.blindSpeed)
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if let q = await readPose(), MotionMath.isOnTarget(q, target) { return .arrived }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if let q = await readPose(), MotionMath.isOnTarget(q, target, tolerance: c.settleTolerance) { return .arrived }
                 return .stoppedShort(await readPose() ?? last)
             }
         }
