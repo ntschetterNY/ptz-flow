@@ -337,8 +337,8 @@ final class CoordinationTests: XCTestCase {
             var worst = 0.0
             while !Task.isCancelled {
                 let q = cam.pose
-                let fp = Double(q.pan) / 800, fz = Double(q.zoom) / 6000
-                if fp > 0.1, fp < 0.9 { worst = max(worst, abs(fp - fz)) }
+                let along = FramePath(from: .home, to: to).progress(of: q)
+                if let fp = along[0], let fz = along[2], fp > 0.1, fp < 0.9 { worst = max(worst, abs(fp - fz)) }
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
             return worst
@@ -643,5 +643,81 @@ final class MoveDecodingTests: XCTestCase {
         XCTAssertEqual(moves.first?.trackAfterArriving, false)
         XCTAssertEqual(moves.first?.easing, .gentle)
         XCTAssertNil(moves.first?.focus)
+    }
+}
+
+
+final class StraightPathTests: XCTestCase {
+    func testLensRoundTripsAndRises() {
+        for z in stride(from: 0, through: 16384, by: 512) {
+            XCTAssertEqual(Lens.zoom(magnification: Lens.magnification(zoom: Double(z))), Double(z), accuracy: 0.5)
+        }
+        XCTAssertEqual(Lens.magnification(zoom: 0), 1, accuracy: 1e-9)
+        XCTAssertEqual(Lens.magnification(zoom: 16384), 20, accuracy: 1e-9)
+        XCTAssertEqual(Lens.magnification(zoom: 5793), 2, accuracy: 1e-6)
+    }
+
+    func testPathStartsAndEndsOnTheShots() {
+        let a = Pose(pan: -300, tilt: 120, zoom: 0), b = Pose(pan: 500, tilt: -400, zoom: 9768)
+        let path = FramePath(from: a, to: b)
+        let start = path.point(time: 0), end = path.point(time: 1)
+        XCTAssertEqual(start.pan, -300, accuracy: 1e-6); XCTAssertEqual(start.zoom, 0, accuracy: 0.5)
+        XCTAssertEqual(end.tilt, -400, accuracy: 1e-6); XCTAssertEqual(end.zoom, 9768, accuracy: 0.5)
+    }
+
+    /// Wide shot to the pulpit (tilt down and zoom in). Where the pulpit sits in the picture must move steadily
+    /// from its spot in the wide shot to the centre: never toward the edge first and back (what the recording showed).
+    func testSubjectSlidesStraightToItsEndSpot() {
+        let a = Pose(pan: 0, tilt: 0, zoom: 0), b = Pose(pan: 250, tilt: -400, zoom: 9768)
+        let path = FramePath(from: a, to: b)
+        let wideHeight = 1200.0 // tilt units across the wide shot (any value works)
+        var last: (x: Double, y: Double)?
+        for i in 0...200 {
+            let q = path.point(time: Double(i) / 200)
+            let h = wideHeight / Lens.magnification(zoom: q.zoom)
+            // Where the pulpit (the end shot's centre) sits, in frame heights from the picture's centre.
+            let x = (Double(b.pan) - q.pan) / h, y = (Double(b.tilt) - q.tilt) / h
+            if let l = last {
+                XCTAssertLessThanOrEqual(abs(y), abs(l.y) + 1e-9, "pulpit moved away from centre at step \(i)")
+                XCTAssertLessThanOrEqual(abs(x), abs(l.x) + 1e-9)
+                // And it travels on one straight line: the ratio of its x and y offsets never changes.
+                if abs(y) > 1e-6 { XCTAssertEqual(x / y, Double(b.pan) / Double(b.tilt), accuracy: 1e-6) }
+            }
+            last = (x, y)
+        }
+    }
+
+    /// On the simulated camera no axis ever reverses or goes past the end point, and the axes stay together.
+    func testGlideNeverLeavesTheLineFromAToB() async {
+        let cam = SimulatedCamera()
+        cam.zoomScale = 1.6 // the lens runs faster than the calibration thinks
+        var c = MotionCalibration()
+        c.tickRate = 50
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let to = Pose(pan: 900, tilt: -500, zoom: 8000)
+        let path = FramePath(from: .home, to: to)
+        let sampler = Task { () -> (reversed: Bool, overshoot: Bool, apart: Double) in
+            var reversed = false, overshoot = false, apart = 0.0
+            var last = cam.pose
+            while !Task.isCancelled {
+                let q = cam.pose
+                if q.pan < last.pan - 2 || q.tilt > last.tilt + 2 || q.zoom < last.zoom - 16 { reversed = true }
+                if q.pan > to.pan + c.settleTolerance || q.tilt < to.tilt - c.settleTolerance
+                    || q.zoom > to.zoom + c.settleTolerance * 8 { overshoot = true }
+                let along = path.progress(of: q).compactMap { $0 }
+                if let lo = along.min(), let hi = along.max(), lo > 0.1, hi < 0.9 { apart = max(apart, hi - lo) }
+                last = q
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return (reversed, overshoot, apart)
+        }
+        let outcome = await engine.perform(Move(id: "s", name: "s", end: to, duration: 2.5, easing: .silk))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        sampler.cancel()
+        let r = await sampler.value
+        XCTAssertEqual(outcome, .arrived)
+        XCTAssertFalse(r.reversed, "an axis moved back toward A")
+        XCTAssertFalse(r.overshoot, "an axis went past B")
+        XCTAssertLessThan(r.apart, 0.2, "the axes drifted apart by \(r.apart)")
     }
 }
