@@ -8,7 +8,7 @@
 //   <select data-setting="mode"> with static <option>s               plain choice
 (() => {
 	let socket;
-	let context;
+	let context; // the property inspector's own id from Stream Deck (not the action's), used on every message
 	let actionUUID;
 	let settings = {};
 	let options = null;
@@ -22,6 +22,9 @@
 
 	function save() {
 		send("setSettings", settings);
+		// Also hand the settings to the plugin, which saves them on the key itself (belt and braces:
+		// some Stream Deck versions are picky about which id a property inspector's setSettings uses).
+		send("sendToPlugin", { event: "save", settings });
 	}
 
 	function option(value, label) {
@@ -102,12 +105,23 @@
 
 	window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, _info, actionInfo) => {
 		const info = JSON.parse(actionInfo);
-		context = info.context;
+		// Messages from the property inspector must carry the id Stream Deck gave it at registration;
+		// with the action's id instead, Stream Deck ignores setSettings and nothing is saved.
+		context = uuid;
 		actionUUID = info.action;
 		settings = info.payload?.settings ?? {};
 		wire();
 		render();
 		socket = new WebSocket(`ws://127.0.0.1:${port}`);
+		// If the plugin never answers, say so instead of "Looking for PTZ Flow…" forever.
+		setTimeout(() => {
+			if (options) return;
+			const status = $("#status");
+			if (status) {
+				status.className = "status off";
+				status.textContent = "No answer from the PTZ Flow plugin. Quit and reopen Stream Deck.";
+			}
+		}, 6000);
 		socket.onopen = () => {
 			socket.send(JSON.stringify({ event: registerEvent, uuid }));
 			send("sendToPlugin", { event: "options" });

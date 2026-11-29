@@ -16,7 +16,7 @@ import { mixer } from "../mixer";
 import { ptzState, send } from "../ptzflow";
 import { COLORS, toDataURL } from "../render";
 import type { Axis } from "../jog";
-import { answerOptions } from "./base";
+import { answerOptions, savedSettings } from "./base";
 
 type DialSettings = { axis?: Axis; speed?: "fine" | "normal" | "fast" };
 
@@ -89,7 +89,18 @@ export class PTZDialAction extends SingletonAction<DialSettings> {
 		await this.#refresh(ev.action);
 	}
 
+	override async onPropertyInspectorDidAppear(): Promise<void> {
+		await answerOptions({ event: "options" });
+	}
+
 	override async onSendToPlugin(ev: SendToPluginEvent<JsonValue, DialSettings>): Promise<void> {
+		const saved = savedSettings<DialSettings>(ev.payload);
+		if (saved) {
+			this.#settings.set(ev.action.id, saved);
+			await ev.action.setSettings(saved);
+			if (ev.action.isDial()) await this.#refresh(ev.action);
+			return;
+		}
 		await answerOptions(ev.payload);
 	}
 

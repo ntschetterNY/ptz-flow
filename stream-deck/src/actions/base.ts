@@ -43,8 +43,20 @@ export abstract class LiveAction<T extends JsonObject> extends SingletonAction<T
 		void this.redraw(ev.action);
 	}
 
+	/** Send the lists as soon as the settings panel opens, rather than waiting to be asked. */
+	override async onPropertyInspectorDidAppear(): Promise<void> {
+		await answerOptions({ event: "options" });
+	}
+
 	/** The property inspector asks for the lists it shows in its dropdowns. */
 	override async onSendToPlugin(ev: SendToPluginEvent<JsonValue, T>): Promise<void> {
+		const saved = savedSettings<T>(ev.payload);
+		if (saved) {
+			this.#settings.set(ev.action.id, saved);
+			await ev.action.setSettings(saved);
+			await this.redraw(ev.action);
+			return;
+		}
 		await answerOptions(ev.payload);
 	}
 
@@ -89,4 +101,11 @@ export async function answerOptions(payload: JsonValue): Promise<void> {
 		scenes: state?.scenes ?? [],
 		moves: (state?.moves ?? []).map((m) => ({ id: m.id, name: m.name, preset: m.preset ?? null, scene: m.scene ?? null })),
 	});
+}
+
+/** The settings in a property inspector's `{ event: "save", settings }` message, if that's what it is. */
+export function savedSettings<T extends JsonObject>(payload: JsonValue): T | null {
+	const p = payload as { event?: string; settings?: unknown } | null;
+	if (p?.event !== "save" || !p.settings || typeof p.settings !== "object" || Array.isArray(p.settings)) return null;
+	return p.settings as T;
 }
