@@ -257,6 +257,63 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The camera preset number a move uses: the one chosen for it, else its place in the list.
+    func cameraPresetNumber(for moveID: String) -> Int {
+        guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return 1 }
+        return moves[i].cameraPreset ?? (i + 1)
+    }
+
+    /// Stores a move's end point (and its saved focus) in the camera's own preset slot, so Ecamm's BirdDog
+    /// control can recall it. The camera has to be pointed there to store it, so this MOVES the camera.
+    func storeOnCamera(_ moveID: String) {
+        guard let engine, let camera, let move = moves.first(where: { $0.id == moveID }) else {
+            addLog("Can't store presets: camera not connected")
+            return
+        }
+        let number = cameraPresetNumber(for: moveID)
+        stop()
+        moveTask = Task { [weak self] in
+            await self?.storeOne(move, number: number, engine: engine, camera: camera)
+        }
+    }
+
+    /// Stores every move into the camera's presets, one after another.
+    func storeAllOnCamera() {
+        guard let engine, let camera else {
+            addLog("Can't store presets: camera not connected")
+            return
+        }
+        let list = moves.map { ($0, cameraPresetNumber(for: $0.id)) }
+        stop()
+        moveTask = Task { [weak self] in
+            for (move, number) in list {
+                guard !Task.isCancelled else { return }
+                await self?.storeOne(move, number: number, engine: engine, camera: camera)
+            }
+            self?.addLog("Stored \(list.count) moves as camera presets")
+        }
+    }
+
+    private func storeOne(_ move: Move, number: Int, engine: MoveEngine, camera: BirdDogCamera) async {
+        addLog("Storing “\(move.name)” as camera preset \(number)…")
+        let outcome = await engine.rush(to: move.end)
+        guard !Task.isCancelled else { return }
+        if outcome != .arrived {
+            addLog("“\(move.name)” didn't reach its end point, so camera preset \(number) was NOT stored")
+            return
+        }
+        if let f = move.focus {
+            camera.setFocus(f)
+        } else {
+            await lockFocus(camera)
+        }
+        try? await Task.sleep(nanoseconds: 1_200_000_000) // let the lens settle before it's memorised
+        guard !Task.isCancelled else { return }
+        camera.storePreset(max(number - 1, 0))
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        addLog("Stored “\(move.name)” as camera preset \(number)")
+    }
+
     func clearFocus(for moveID: String) {
         guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return }
         moves[i].focus = nil

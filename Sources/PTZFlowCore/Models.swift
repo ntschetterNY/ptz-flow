@@ -41,9 +41,12 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
     /// A saved lens focus position for this shot. When set, the camera uses manual focus and goes to exactly
     /// this focus every time the move runs, instead of autofocusing on arrival.
     public var focus: Int?
+    /// The camera's own preset number (1 = first slot) this shot is also stored in, so other software that
+    /// recalls camera presets (Ecamm's BirdDog control, the BirdDog web page) can go to it too.
+    public var cameraPreset: Int?
 
     public init(id: String, name: String, ecammScene: String? = nil, start: Pose? = nil, end: Pose, duration: Double,
-                easing: Easing, trackAfterArriving: Bool = false, focus: Int? = nil) {
+                easing: Easing, trackAfterArriving: Bool = false, focus: Int? = nil, cameraPreset: Int? = nil) {
         self.id = id
         self.name = name
         self.ecammScene = ecammScene
@@ -53,6 +56,7 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         self.easing = easing
         self.trackAfterArriving = trackAfterArriving
         self.focus = focus
+        self.cameraPreset = cameraPreset
     }
 
     // Older saved moves don't have every field; fill in defaults instead of throwing the file away.
@@ -67,6 +71,7 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         easing = (try? c.decodeIfPresent(Easing.self, forKey: .easing)) ?? .silk
         trackAfterArriving = try c.decodeIfPresent(Bool.self, forKey: .trackAfterArriving) ?? false
         focus = try c.decodeIfPresent(Int.self, forKey: .focus)
+        cameraPreset = try c.decodeIfPresent(Int.self, forKey: .cameraPreset)
     }
 
     /// A new, empty move, ready for its points to be captured.

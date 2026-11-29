@@ -183,7 +183,14 @@ struct MoveEditor: View {
                 }
             }
             .frame(minHeight: 100)
-            Text("Drag to reorder. The first four are the preset tiles.").font(.caption2).foregroundStyle(.tertiary)
+            HStack {
+                Text("Drag to reorder. The first four are the preset tiles.").font(.caption2).foregroundStyle(.tertiary)
+                Spacer()
+                Button("Store all on camera") { model.storeAllOnCamera() }
+                    .font(.caption2)
+                    .buttonStyle(.borderless)
+                    .help("Saves every move into the camera's own presets (for Ecamm's BirdDog presets). The camera visits each shot, so do this off air.")
+            }
         }
     }
 }
@@ -248,6 +255,22 @@ struct MoveSettings: View {
                 if move.focus != nil {
                     Button("Clear") { model.clearFocus(for: move.id) }
                 }
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
+
+            HStack {
+                Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                Stepper(value: Binding(
+                    get: { move.cameraPreset ?? model.cameraPresetNumber(for: move.id) },
+                    set: { move.cameraPreset = $0; model.saveMoves() }
+                ), in: 1...64) {
+                    Text("Camera preset \(move.cameraPreset ?? model.cameraPresetNumber(for: move.id))")
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Store on camera") { model.storeOnCamera(move.id) }
+                    .help("Saves this shot (and its focus) into the camera's own preset, so Ecamm's BirdDog presets can recall it. Moves the camera there first.")
             }
             .font(.caption)
             .buttonStyle(.borderless)
