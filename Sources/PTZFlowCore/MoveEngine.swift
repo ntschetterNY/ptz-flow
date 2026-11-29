@@ -557,7 +557,9 @@ public final class MoveEngine: @unchecked Sendable {
                             let moved = coord(reading.pose, a) - coord(prev.pose, a)
                             let enough = a == .zoom ? 40.0 : 6.0
                             guard abs(moved) >= enough, (moved > 0) == (step > 0) else { continue }
-                            map.learn(a, step: step, measured: moved / dt, weight: 0.15)
+                            // Learn fast while the map is new, then settle down so one odd reading can't upset it.
+                            let weight = map.samples[a.rawValue] < 10 ? 0.5 : 0.15
+                            map.learn(a, step: step, measured: moved / dt, weight: weight)
                         }
                         previous = reading
                     }
@@ -571,7 +573,7 @@ public final class MoveEngine: @unchecked Sendable {
                     for (i, a) in axes.enumerated() where abs(journey[i]) >= minJourney[i] {
                         let actual = (coord(reading.pose, a) - coord(from, a)) / journey[i]
                         let behind = planned - actual // + means behind the plan
-                        paceTarget[i] = min(max(1 + 2.5 * behind, 0.7), 1.5)
+                        paceTarget[i] = min(max(1 + 4 * behind, 0.5), 1.6)
                     }
                 }
             }
@@ -589,9 +591,9 @@ public final class MoveEngine: @unchecked Sendable {
                 send(MotionMath.Velocity(pan: map.step(.pan, for: u.pan), tilt: map.step(.tilt, for: u.tilt),
                                          zoom: map.step(.zoom, for: u.zoom)))
             } else {
-                // Pace changes slowly (at most 0.6 per second), so speed adjustments are never visible as a bump.
+                // Pace changes gradually (at most 1.5 per second, 3% per tick), so adjustments never show as a bump.
                 for i in 0..<3 {
-                    let d = paceTarget[i] - pace[i], cap = 0.6 * interval
+                    let d = paceTarget[i] - pace[i], cap = 1.5 * interval
                     pace[i] += min(max(d, -cap), cap)
                 }
                 let rate = duration > 0 ? easing.slope(p) / duration : 0
