@@ -14,6 +14,7 @@ struct PTZFlowApp: App {
         WindowGroup("PTZ Flow") {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.autoUpdater)
                 .frame(minWidth: 1000, minHeight: 640)
                 .preferredColorScheme(.dark)
         }

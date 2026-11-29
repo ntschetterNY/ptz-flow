@@ -31,6 +31,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>PTZ Flow controls your PTZ camera over the local network.</string>
+  <key>PTZFlowSourceDir</key><string>${PWD}</string>
+  <key>PTZFlowSourceCommit</key><string>$(git rev-parse HEAD 2>/dev/null || true)</string>
   <key>NSAppleEventsUsageDescription</key><string>PTZ Flow switches Ecamm Live scenes when you trigger a move.</string>
 </dict>
 </plist>

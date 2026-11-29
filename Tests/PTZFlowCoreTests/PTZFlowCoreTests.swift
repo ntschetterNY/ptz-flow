@@ -590,6 +590,37 @@ final class SpeedAndFocusTests: XCTestCase {
         XCTAssertEqual(back?.cameraSpeed, 12)
     }
 
+    func testSpeedMapRoundTripsAndIsMonotonic() {
+        var m = SpeedMap()
+        for step in [1.0, 2.5, 7, 40, 200, 255] {
+            XCTAssertEqual(m.step(.pan, for: m.speed(.pan, step: step)), step, accuracy: 1e-6)
+        }
+        XCTAssertEqual(m.step(.zoom, for: -m.speed(.zoom, step: 9)), -9, accuracy: 1e-6)
+        // Teach it that zoom step 3 is really three times faster than guessed.
+        for _ in 0..<40 { m.learn(.zoom, step: 3, measured: 3 * 3 * 250) }
+        XCTAssertEqual(m.speed(.zoom, step: 3), 2250, accuracy: 150)
+        let zs = m.zoom
+        XCTAssertTrue(zip(zs, zs.dropFirst()).allSatisfy { $0 < $1 }, "faster steps must stay faster: \(zs)")
+        // So to get that speed it now asks for a lower step.
+        XCTAssertLessThan(m.step(.zoom, for: 2250), 3.3)
+    }
+
+    func testGlideLearnsWhatTheCameraReallyDoes() async {
+        let cam = SimulatedCamera()
+        cam.speedScale = 2 // the real head is twice as fast as the starting guess
+        var c = MotionCalibration()
+        c.tickRate = 50
+        c.latency = 0
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let before = engine.speedMap
+        let move = Move(id: "l", name: "l", end: Pose(pan: 1500, tilt: 0, zoom: 0), duration: 3, easing: .linear)
+        let outcome = await engine.perform(move)
+        XCTAssertEqual(outcome, .arrived)
+        XCTAssertGreaterThan(engine.speedMap.samples[SpeedMap.Axis.pan.rawValue], 0)
+        // For the cruise speed (500 units/s) it now knows to ask for fewer steps than the guess said.
+        XCTAssertLessThan(engine.speedMap.step(.pan, for: 500), before.step(.pan, for: 500) * 0.85)
+    }
+
     func testFocusBytes() {
         XCTAssertEqual(VISCA.focusDirect(0x1234), [0x81, 0x01, 0x04, 0x48, 0x01, 0x02, 0x03, 0x04, 0xFF])
         XCTAssertEqual(VISCA.focusDrive(speed: 2), [0x81, 0x01, 0x04, 0x08, 0x22, 0xFF])
