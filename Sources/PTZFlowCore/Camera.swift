@@ -21,6 +21,8 @@ public protocol PTZCamera: AnyObject, Sendable {
     func setFocus(_ position: Int)
     /// Turns the focus ring: positive = farther, negative = nearer, 0 = stop (speed 0...7).
     func driveFocus(_ speed: Int)
+    /// Stores where the camera is now (position, zoom and focus) in the camera's own preset slot (0-based).
+    func storePreset(_ slot: Int)
 }
 
 public extension PTZCamera {
@@ -28,6 +30,7 @@ public extension PTZCamera {
     func readFocus() async -> Int? { nil }
     func setFocus(_ position: Int) {}
     func driveFocus(_ speed: Int) {}
+    func storePreset(_ slot: Int) {}
 }
 
 /// A BirdDog PTZ camera controlled over VISCA-over-IP.
@@ -126,6 +129,10 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     public func setFocus(_ position: Int) {
         client.command(VISCA.focusMode(auto: false))
         client.command(VISCA.focusDirect(position))
+    }
+
+    public func storePreset(_ slot: Int) {
+        client.command(VISCA.presetSet(slot))
     }
 
     public func driveFocus(_ speed: Int) {

@@ -330,6 +330,7 @@ final class CoordinationTests: XCTestCase {
         cam.zoomScale = 2
         var c = MotionCalibration()
         c.tickRate = 50
+        c.syncAxes = true
         let engine = MoveEngine(camera: cam, calibration: c)
         let to = Pose(pan: 800, tilt: 0, zoom: 6000)
         let sampler = Task { () -> Double in
@@ -542,6 +543,29 @@ final class SpeedAndFocusTests: XCTestCase {
         tuned.panTiltAcceleration = 777
         let again = try JSONDecoder().decode(MotionCalibration.self, from: JSONEncoder().encode(tuned))
         XCTAssertEqual(again.upgraded(), tuned)
+    }
+
+    func testFinishSlowsSmoothlyIntoTheEndPoint() {
+        let c = MotionCalibration()
+        let to = Pose(pan: 1000, tilt: 0, zoom: 8000)
+        var last = Double.infinity
+        for gap in stride(from: 600, through: 0, by: -20) {
+            let v = MotionMath.approach(from: Pose(pan: 1000 - gap, tilt: 0, zoom: 8000 - gap * 8), to: to, calibration: c)
+            XCTAssertGreaterThanOrEqual(v.pan, 0)
+            XCTAssertLessThanOrEqual(v.pan, last + 1e-9, "speed must only fall as it closes in")
+            last = v.pan
+        }
+        XCTAssertEqual(last, 0) // on the point: stopped
+        // Overshot: it comes back, gently.
+        let back = MotionMath.approach(from: Pose(pan: 1030, tilt: 0, zoom: 8000), to: to, calibration: c)
+        XCTAssertLessThan(back.pan, 0)
+        XCTAssertGreaterThan(back.pan, -40)
+    }
+
+    func testMoveRemembersCameraPreset() throws {
+        let m = Move(id: "s", name: "Sermon", end: .home, duration: 3, easing: .swift, cameraPreset: 3)
+        XCTAssertEqual(try JSONDecoder().decode(Move.self, from: JSONEncoder().encode(m)).cameraPreset, 3)
+        XCTAssertEqual(VISCA.presetSet(2), [0x81, 0x01, 0x04, 0x3F, 0x01, 0x02, 0xFF])
     }
 
     func testFocusBytes() {

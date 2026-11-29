@@ -6,7 +6,7 @@ import Foundation
 public struct MotionCalibration: Codable, Equatable, Sendable {
     /// Which set of default limits this was saved with. When the defaults change (the app got faster or
     /// smoother), an older saved calibration keeps what it has learned about the camera but takes the new limits.
-    public static let currentProfile = 2
+    public static let currentProfile = 3
     public var profile: Int = MotionCalibration.currentProfile
     /// Pan position units per second, per extended speed step (0...255).
     public var panUnitsPerSecondPerStep: Double = 4
@@ -38,7 +38,9 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
     /// A glide that ends this close (pan/tilt units; zoom allows 8x) is left alone: no landing nudge at all.
     public var settleTolerance: Int = 6
     /// Keep pan, tilt and zoom at the same percentage of their journeys (an axis that gets ahead waits).
-    public var syncAxes: Bool = true
+    /// Off by default: on the real camera the waiting showed up as the whole shot stopping mid-move and
+    /// then lurching to catch up. Each axis still adapts its speed live, so they stay close anyway.
+    public var syncAxes: Bool = false
     /// Command rate in Hz.
     public var tickRate: Double = 20
 
@@ -145,6 +147,25 @@ public enum MotionMath {
                         zoom: axis(from.zoom, to.zoom, fractions[2]))
         return (pose, Double(to.pan - from.pan) * rates[0], Double(to.tilt - from.tilt) * rates[1],
                 Double(to.zoom - from.zoom) * rates[2], held)
+    }
+
+    /// The finish: each axis heads for the end point and slows down at a steady rate, so it arrives with
+    /// no speed left (no hard stop), and very small gaps close gently instead of overshooting.
+    public static func approach(from p: Pose, to t: Pose, calibration c: MotionCalibration) -> Velocity {
+        func axis(_ error: Int, decel: Double, deadband: Double, unitsPerStep: Double, limit: Double) -> Double {
+            let e = abs(Double(error)) - deadband
+            guard e > 0, unitsPerStep > 0 else { return 0 }
+            let speed = min((2 * decel * e).squareRoot(), 4 * e) // units per second
+            return min(speed / unitsPerStep, limit) * (error > 0 ? 1 : -1)
+        }
+        let half = Double(c.settleTolerance) / 2
+        return Velocity(
+            pan: axis(t.pan - p.pan, decel: 0.25 * c.panTiltAcceleration * c.panUnitsPerSecondPerStep,
+                      deadband: half, unitsPerStep: c.panUnitsPerSecondPerStep, limit: 255),
+            tilt: axis(t.tilt - p.tilt, decel: 0.25 * c.panTiltAcceleration * c.tiltUnitsPerSecondPerStep,
+                       deadband: half, unitsPerStep: c.tiltUnitsPerSecondPerStep, limit: 255),
+            zoom: axis(t.zoom - p.zoom, decel: 0.25 * c.zoomAcceleration * c.zoomUnitsPerSecondPerStep,
+                       deadband: half * 8, unitsPerStep: c.zoomUnitsPerSecondPerStep, limit: 15))
     }
 
     public static func velocity(target: Pose, panVelocity: Double, tiltVelocity: Double, zoomVelocity: Double,
@@ -405,6 +426,10 @@ public final class MoveEngine: @unchecked Sendable {
         }
         defer { reader.cancel() }
         var lastUsed: Date?
+        // The latest correction, kept between readings. (Applying it only on the ticks that had a fresh
+        // reading made the speed flick up and down every other tick.)
+        var correction = MotionMath.Velocity(pan: 0, tilt: 0, zoom: 0)
+        var lastCmd = MotionMath.Command(panStep: 0, tiltStep: 0, zoomStep: 0)
         // How far (as a share of the whole move) one axis may run ahead of the slowest before it waits.
         let lead = 0.06 + min(c.latency / max(duration, 0.5), 0.06)
 
@@ -413,21 +438,30 @@ public final class MoveEngine: @unchecked Sendable {
             let p = duration > 0 ? min(elapsed / duration, 1) : 1
             progress(p * 0.97) // the landing finishes the bar
             if p >= 1 {
-                // The plan is finished; keep going briefly while a held or slow axis catches up, so the
-                // axes still arrive together rather than leaving the remainder to the landing.
-                let behind = latest.value.map { !MotionMath.isClose($0.pose, to, calibration: c) } ?? false
-                if !behind || elapsed > duration + 0.6 { break }
+                // The plan is finished. Any axis that isn't there yet glides in and slows to a stop on the
+                // end point (rather than being left for the camera's own, abrupt, absolute move).
+                guard let reading = latest.value else { break }
+                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5)
+                func ahead(_ x: Int, _ step: Int, _ rate: Double) -> Int { x + Int((Double(step) * rate * age).rounded()) }
+                let predicted = Pose(pan: ahead(reading.pose.pan, lastCmd.panStep, c.panUnitsPerSecondPerStep),
+                                     tilt: ahead(reading.pose.tilt, lastCmd.tiltStep, c.tiltUnitsPerSecondPerStep),
+                                     zoom: ahead(reading.pose.zoom, lastCmd.zoomStep, c.zoomUnitsPerSecondPerStep))
+                if MotionMath.isOnTarget(predicted, to, tolerance: c.settleTolerance) || elapsed > duration + 3 { break }
+                let cmd = shaper.shape(MotionMath.approach(from: predicted, to: to, calibration: c), dt: interval)
+                camera.drive(panSpeed: cmd.panStep, tiltSpeed: cmd.tiltStep, zoomSpeed: cmd.zoomStep)
+                learner.commanded(cmd, dt: interval)
+                lastCmd = cmd
+                tick += 1
+                await Self.sleep(until: started.addingTimeInterval(Double(tick) * interval))
+                continue
             }
             // Keep pan, tilt and zoom at the same percentage of their journeys, judged by the latest reading.
             let along = c.syncAxes ? latest.value.map { MotionMath.axisProgress(from: from, to: to, measured: $0.pose) } : nil
             let now = MotionMath.coordinated(from: from, to: to, duration: duration, easing: easing, progress: p,
                                              measured: along, lead: lead)
-            var measured: Pose?
-            var reference = now.pose
             if let reading = latest.value, reading.at != lastUsed {
                 // Use each reading once, against where the camera should have been when it was taken.
                 lastUsed = reading.at
-                measured = reading.pose
                 learner.observe(reading.pose)
                 // Adjust each axis's speed conversion to what this camera is really doing right now.
                 let live = learner.liveRates()
@@ -439,16 +473,20 @@ public final class MoveEngine: @unchecked Sendable {
                 c.tiltUnitsPerSecondPerStep = adapt(c.tiltUnitsPerSecondPerStep, live.tilt, calibration.tiltUnitsPerSecondPerStep)
                 c.zoomUnitsPerSecondPerStep = adapt(c.zoomUnitsPerSecondPerStep, live.zoom, calibration.zoomUnitsPerSecondPerStep)
                 let then = reading.at.timeIntervalSince(started) - (c.latency - camera.latencyEstimate / 2)
-                reference = MotionMath.coordinated(from: from, to: to, duration: duration, easing: easing,
-                                                   progress: duration > 0 ? min(max(then / duration, 0), 1) : 1,
-                                                   measured: along, lead: lead).pose
+                let reference = MotionMath.coordinated(from: from, to: to, duration: duration, easing: easing,
+                                                       progress: duration > 0 ? min(max(then / duration, 0), 1) : 1,
+                                                       measured: along, lead: lead).pose
+                correction = MotionMath.velocity(target: reference, panVelocity: 0, tiltVelocity: 0, zoomVelocity: 0,
+                                                 measured: reading.pose, calibration: c)
             }
-            let ff = p >= 1 ? 0.0 : 1.0 // after the plan ends, only close the remaining gap
-            let v = MotionMath.velocity(target: reference, panVelocity: now.panVelocity * ff, tiltVelocity: now.tiltVelocity * ff,
-                                        zoomVelocity: now.zoomVelocity * ff, measured: measured, calibration: c)
+            let ff = MotionMath.velocity(target: now.pose, panVelocity: now.panVelocity, tiltVelocity: now.tiltVelocity,
+                                         zoomVelocity: now.zoomVelocity, measured: nil, calibration: c)
+            let v = MotionMath.Velocity(pan: ff.pan + correction.pan, tilt: ff.tilt + correction.tilt,
+                                        zoom: ff.zoom + correction.zoom)
             let cmd = shaper.shape(v, dt: interval)
             camera.drive(panSpeed: cmd.panStep, tiltSpeed: cmd.tiltStep, zoomSpeed: cmd.zoomStep)
             learner.commanded(cmd, dt: interval)
+            lastCmd = cmd
             tick += 1
             await Self.sleep(until: started.addingTimeInterval(Double(tick) * interval))
         }
