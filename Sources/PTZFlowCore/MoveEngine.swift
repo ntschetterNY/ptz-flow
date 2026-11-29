@@ -529,14 +529,27 @@ public final class MoveEngine: @unchecked Sendable {
             if history.count > 200 { history.removeFirst(history.count - 200) }
         }
 
-        /// The step an axis was held at for the whole of [a, b], or nil if it changed.
-        func heldStep(_ axis: SpeedMap.Axis, from a: Date, to b: Date) -> Int? {
+        /// What an axis was commanded over [a, b]: its time-weighted mean step and the distance the map
+        /// predicted for that. Nil if the axis stopped, reversed or swung too much to say which step it measured.
+        func window(_ axis: SpeedMap.Axis, from a: Date, to b: Date) -> (step: Double, predicted: Double)? {
             guard let before = history.last(where: { $0.at <= a }) else { return nil }
-            let step = stepOf(before.cmd, axis)
-            for h in history where h.at > a && h.at <= b {
-                if stepOf(h.cmd, axis) != step { return nil }
+            var segments = [(at: a, step: stepOf(before.cmd, axis))]
+            for h in history where h.at > a && h.at <= b { segments.append((at: h.at, step: stepOf(h.cmd, axis))) }
+            let total = b.timeIntervalSince(a)
+            guard total > 0 else { return nil }
+            var weighted = 0.0, predicted = 0.0
+            for (i, seg) in segments.enumerated() {
+                let end = i + 1 < segments.count ? segments[i + 1].at : b
+                let d = end.timeIntervalSince(seg.at)
+                let s = Double(seg.step)
+                weighted += s * d
+                predicted += (s > 0 ? 1 : s < 0 ? -1 : 0) * map.speed(axis, step: s) * d
             }
-            return step
+            let steps = segments.map { $0.step }
+            guard let lo = steps.min(), let hi = steps.max(), lo * hi > 0 else { return nil }
+            let mean = weighted / total
+            guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.25 * abs(mean)), predicted != 0 else { return nil }
+            return (mean, predicted)
         }
 
         while !Task.isCancelled {
@@ -553,13 +566,16 @@ public final class MoveEngine: @unchecked Sendable {
                     let dt = reading.at.timeIntervalSince(prev.at)
                     if dt >= 0.15 {
                         for a in axes {
-                            guard let step = heldStep(a, from: prev.at, to: reading.at), step != 0 else { continue }
+                            guard let w = window(a, from: prev.at, to: reading.at) else { continue }
                             let moved = coord(reading.pose, a) - coord(prev.pose, a)
                             let enough = a == .zoom ? 40.0 : 6.0
-                            guard abs(moved) >= enough, (moved > 0) == (step > 0) else { continue }
+                            guard abs(moved) >= enough, (moved > 0) == (w.step > 0) else { continue }
+                            // The camera covered moved/predicted of what the map expected; learn that ratio at the mean step.
+                            let step = Int(abs(w.step).rounded())
+                            let measured = map.speed(a, step: Double(step)) * moved / w.predicted
                             // Learn fast while the map is new, then settle down so one odd reading can't upset it.
                             let weight = map.samples[a.rawValue] < 10 ? 0.5 : 0.15
-                            map.learn(a, step: step, measured: moved / dt, weight: weight)
+                            map.learn(a, step: step, measured: measured, weight: weight)
                         }
                         previous = reading
                     }
