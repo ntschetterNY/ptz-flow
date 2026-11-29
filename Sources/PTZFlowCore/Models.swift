@@ -38,9 +38,12 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
     public var easing: Easing
     /// Hand over to AI tracking once the camera arrives at the end point.
     public var trackAfterArriving: Bool
+    /// A saved lens focus position for this shot. When set, the camera uses manual focus and goes to exactly
+    /// this focus every time the move runs, instead of autofocusing on arrival.
+    public var focus: Int?
 
     public init(id: String, name: String, ecammScene: String? = nil, start: Pose? = nil, end: Pose, duration: Double,
-                easing: Easing, trackAfterArriving: Bool = false) {
+                easing: Easing, trackAfterArriving: Bool = false, focus: Int? = nil) {
         self.id = id
         self.name = name
         self.ecammScene = ecammScene
@@ -49,6 +52,7 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         self.duration = duration
         self.easing = easing
         self.trackAfterArriving = trackAfterArriving
+        self.focus = focus
     }
 
     // Older saved moves don't have every field; fill in defaults instead of throwing the file away.
@@ -62,11 +66,12 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 4
         easing = (try? c.decodeIfPresent(Easing.self, forKey: .easing)) ?? .silk
         trackAfterArriving = try c.decodeIfPresent(Bool.self, forKey: .trackAfterArriving) ?? false
+        focus = try c.decodeIfPresent(Int.self, forKey: .focus)
     }
 
     /// A new, empty move, ready for its points to be captured.
     public static func blank(named name: String, end: Pose = .home) -> Move {
-        Move(id: UUID().uuidString, name: name, ecammScene: nil, start: nil, end: end, duration: 5, easing: .silk)
+        Move(id: UUID().uuidString, name: name, ecammScene: nil, start: nil, end: end, duration: 3, easing: .swift)
     }
 
     /// Placeholder moves. Their poses are zero until captured from the real camera.

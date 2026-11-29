@@ -14,7 +14,7 @@ Early starter. It compiles and its unit tests run on GitHub Actions (macOS). **I
 | Piece | State |
 | --- | --- |
 | VISCA-over-IP client (pan/tilt/zoom drive, position read-back, focus) | written, unit-tested packet bytes |
-| Eased move engine: A → B, 5 curves incl. "Silk", acceleration-limited, latency-aware correction, gentle settle | written, simulated in tests, needs on-camera calibration |
+| Eased move engine: A → B, 6 curves incl. "Swift" and "Silk", acceleration-limited, latency-aware correction, gentle settle | written, simulated in tests, needs on-camera calibration |
 | Move editor: set/go to A and B, duration slider, add/delete moves | written |
 | NDI preview (loads the NDI runtime at launch; low-bandwidth stream) | written, needs the NDI SDK for Apple installed |
 | AI tracking (Apple Vision on-device, 1€ filter, dead zone, zoom-aware, eased start/stop) | written, needs tuning on the real stage |
@@ -47,7 +47,8 @@ For the preview and AI tracking, install the free **NDI SDK for Apple** (ndi.vid
 The left side is split: four **preset tiles** on top (each shows a picture of where it ends), and the selected move's settings below.
 
 1. Jog the camera to the shot and press **Save end point**. That also grabs the tile's picture.
-2. Pick a time and a curve. **Silk** has no kick at either end.
+2. Pick a time and a curve. **Swift** is the quick one: it speeds up and slows down smoothly but doesn't crawl at the end. **Silk** is softer and slower to settle.
+   To keep a scene's focus, get the shot sharp (**Refocus now**, or **Nearer** / **Farther**) and press **Save focus**. That move then goes to exactly that focus every time instead of autofocusing on arrival.
 3. Click the tile (or press **Go**) to glide there. Every move finishes with the camera's own exact position move, so it always lands on the saved point.
 4. Optionally type the Ecamm scene name, and tick *Start AI tracking when it arrives* for shots like the sermon. A start point is optional and tucked away; most moves don't need one.
 

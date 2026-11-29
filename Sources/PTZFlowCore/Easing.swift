@@ -7,6 +7,7 @@ public enum Easing: String, Codable, CaseIterable, Sendable {
     case gentle
     case drift
     case silk
+    case swift
 
     public var label: String {
         switch self {
@@ -15,6 +16,7 @@ public enum Easing: String, Codable, CaseIterable, Sendable {
         case .gentle: return "Gentle S-curve"
         case .drift: return "Slow drift"
         case .silk: return "Silk"
+        case .swift: return "Swift (faster, soft landing)"
         }
     }
 
@@ -32,6 +34,15 @@ public enum Easing: String, Codable, CaseIterable, Sendable {
         case .silk: // 7th-order: zero velocity, acceleration and jerk at both ends, so no "kick" leaving or arriving
             let t4 = t * t * t * t
             return t4 * (35 + t * (-84 + t * (70 - 20 * t)))
+        case .swift:
+            // Speeds up smoothly over the first 30%, cruises, then slows smoothly over the last 30%. Its top
+            // speed is far lower than Silk's for the same time (1.4x the average instead of 2.2x), and it
+            // doesn't spend the last second barely moving, so the same move feels quicker and lands cleanly.
+            let a = 0.3, vmax = 1 / (1 - a)
+            func rampUp(_ x: Double) -> Double { vmax * (x / 2 - a / (2 * Double.pi) * sin(Double.pi * x / a)) }
+            if t < a { return rampUp(t) }
+            if t > 1 - a { return 1 - rampUp(1 - t) }
+            return vmax * (a / 2 + (t - a))
         }
     }
 

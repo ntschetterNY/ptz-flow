@@ -15,10 +15,19 @@ public protocol PTZCamera: AnyObject, Sendable {
     func readPower() async -> Bool?
     /// Round-trip time to the camera in seconds (0 if unknown). Larger over a VPN.
     var latencyEstimate: Double { get }
+    /// The lens focus position, or nil if the camera didn't answer.
+    func readFocus() async -> Int?
+    /// Puts the camera in manual focus and drives the lens to an exact focus position.
+    func setFocus(_ position: Int)
+    /// Turns the focus ring: positive = farther, negative = nearer, 0 = stop (speed 0...7).
+    func driveFocus(_ speed: Int)
 }
 
 public extension PTZCamera {
     var latencyEstimate: Double { 0 }
+    func readFocus() async -> Int? { nil }
+    func setFocus(_ position: Int) {}
+    func driveFocus(_ speed: Int) {}
 }
 
 /// A BirdDog PTZ camera controlled over VISCA-over-IP.
@@ -105,6 +114,23 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
 
     public func onePushFocus() {
         client.command(VISCA.onePushAutoFocus)
+    }
+
+    public func readFocus() async -> Int? {
+        await inquiries.acquire()
+        defer { Task { await inquiries.release() } }
+        guard let reply = await client.inquire(VISCA.focusPositionInquiry, replyLength: 7) else { return nil }
+        return VISCA.parseFocus(reply)
+    }
+
+    public func setFocus(_ position: Int) {
+        client.command(VISCA.focusMode(auto: false))
+        client.command(VISCA.focusDirect(position))
+    }
+
+    public func driveFocus(_ speed: Int) {
+        if speed != 0 { client.command(VISCA.focusMode(auto: false)) }
+        client.command(VISCA.focusDrive(speed: speed))
     }
 
     /// The camera's own absolute move: it servos to the exact position. Speed 1 (slowest) ... 24.
