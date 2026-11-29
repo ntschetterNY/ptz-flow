@@ -471,15 +471,17 @@ public final class MoveEngine: @unchecked Sendable {
 
     /// The self-healing glide.
     ///
-    /// 1. Plan: each axis follows the easing curve from start to end in the move's time.
+    /// 1. Plan: the framing travels in a straight line from A to B (see FramePath): pan, tilt and the width of
+    ///    the shot share one progress value that follows the easing curve, so everything in the picture slides
+    ///    straight from where it starts to where it ends.
     /// 2. Feed-forward: the planned speed is turned into a speed step through the learned SpeedMap, so the
     ///    camera is asked for what really produces that speed on this head (not a linear guess).
     /// 3. Watch: position readings arrive on their own beat. Whenever an axis was held at one step between two
     ///    readings, its real speed at that step is measured and the SpeedMap is corrected, during the move.
-    /// 4. Pace: if an axis is behind or ahead of its plan, its speed is scaled up or down a little, with that
-    ///    scale itself changing slowly. Nothing ever stops, waits or reverses mid-move, which is what made the
-    ///    old corrections look jerky.
-    /// 5. Finish: whatever is left glides in on a steady deceleration onto the end point.
+    /// 4. Pace: the whole shot speeds up or slows down together to stay on time, and an axis that drifts from
+    ///    the others is trimmed back to them, with those scales changing slowly. An axis only ever moves toward
+    ///    B and stops when it gets there: nothing reverses or goes past B and comes back.
+    /// 5. Finish: whatever is left glides in on a steady deceleration, every axis timed to arrive together.
     func glide(from: Pose, to: Pose, duration: Double, easing: Easing, progress: @Sendable (Double) -> Void) async {
         var c = calibration
         c.latency = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
@@ -511,7 +513,27 @@ public final class MoveEngine: @unchecked Sendable {
             switch a { case .pan: return cmd.panStep; case .tilt: return cmd.tiltStep; case .zoom: return cmd.zoomStep }
         }
         let journey = axes.map { coord(to, $0) - coord(from, $0) }
-        let minJourney: [Double] = [24, 24, 200]
+        // Planned in terms of the picture: the framing travels in a straight line from A to B.
+        let path = FramePath(from: from, to: to)
+        func plannedPoint(_ t: Double) -> [Double] {
+            let q = path.point(time: easing.value(min(max(t, 0), 1)))
+            return [q.pan, q.tilt, q.zoom]
+        }
+        /// Planned speed of each axis (units per second) at time progress `t`.
+        func plannedVelocity(_ t: Double) -> [Double] {
+            guard duration > 0 else { return [0, 0, 0] }
+            let h = 0.004, a = max(t - h, 0), b = min(t + h, 1)
+            guard b > a else { return [0, 0, 0] }
+            let pa = plannedPoint(a), pb = plannedPoint(b)
+            return (0..<3).map { (pb[$0] - pa[$0]) / ((b - a) * duration) }
+        }
+        /// Only ever move an axis toward B: a speed the other way is dropped to zero.
+        func towardB(_ v: Double, _ i: Int) -> Double {
+            if journey[i] == 0 { return 0 }
+            return (v > 0) == (journey[i] > 0) ? v : 0
+        }
+        // An axis that has reached B stops there; it never goes past and comes back.
+        var arrived = [false, false, false]
         // Speed commands actually sent, with when they took effect (motor lag included).
         var history: [(at: Date, cmd: MotionMath.Command)] = []
         var previous: (pose: Pose, at: Date)?
@@ -582,40 +604,78 @@ public final class MoveEngine: @unchecked Sendable {
                 } else {
                     previous = reading
                 }
-                // Pace: compare each axis's progress with the plan at the moment of the reading.
+                // Pace: all axes share one progress along the path. The whole shot speeds up or slows down
+                // together to stay on time, and an axis that has drifted from the others is trimmed back to
+                // them, so the framing stays on the straight line from A to B instead of each axis
+                // chasing its own schedule.
+                let along = path.progress(of: reading.pose)
+                for i in 0..<3 where !arrived[i] {
+                    if let a = along[i], a >= 1 { arrived[i] = true }
+                }
                 if p < 1 {
                     let then = max(reading.at.timeIntervalSince(started) - c.latency, 0)
-                    let planned = easing.value(duration > 0 ? min(then / duration, 1) : 1)
-                    for (i, a) in axes.enumerated() where abs(journey[i]) >= minJourney[i] {
-                        let actual = (coord(reading.pose, a) - coord(from, a)) / journey[i]
-                        let behind = planned - actual // + means behind the plan
-                        paceTarget[i] = min(max(1 + 4 * behind, 0.5), 1.6)
+                    let planned = path.u(easing.value(duration > 0 ? min(then / duration, 1) : 1))
+                    let known = along.compactMap { $0 }
+                    if !known.isEmpty {
+                        let together = known.reduce(0, +) / Double(known.count)
+                        let overall = min(max(1 + 4 * (planned - together), 0.5), 1.6) // + means behind the plan
+                        for i in 0..<3 {
+                            var trim = 1.0
+                            if let mine = along[i] { trim = min(max(1 + 3 * (together - mine), 0.6), 1.4) }
+                            paceTarget[i] = min(max(overall * trim, 0.3), 2)
+                        }
                     }
                 }
             }
 
-            if p >= 1 {
-                // Finish: steady deceleration onto the end point, from a lag-compensated position estimate.
-                guard let reading = latest.value else { break }
-                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5)
+            // Where the camera is now: the last reading moved on by the speed it was running at since then
+            // (plus motor lag), so stopping decisions aren't made on a stale position.
+            var predicted: Pose?
+            if let reading = latest.value {
+                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5) + c.latency
                 func ahead(_ a: SpeedMap.Axis) -> Int {
                     Int((coord(reading.pose, a) + map.speed(a, step: Double(stepOf(lastCmd, a))) * age).rounded())
                 }
-                let predicted = Pose(pan: ahead(.pan), tilt: ahead(.tilt), zoom: ahead(.zoom))
+                predicted = Pose(pan: ahead(.pan), tilt: ahead(.tilt), zoom: ahead(.zoom))
+            }
+
+            if p >= 1 {
+                // Finish: steady deceleration onto the end point, from a lag-compensated position estimate.
+                guard let predicted else { break }
                 if MotionMath.isOnTarget(predicted, to, tolerance: c.settleTolerance) || elapsed > duration + 3 { break }
-                let u = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
-                send(MotionMath.Velocity(pan: map.step(.pan, for: u.pan), tilt: map.step(.tilt, for: u.tilt),
-                                         zoom: map.step(.zoom, for: u.zoom)))
+                let approach = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
+                // Only toward B, and every axis timed to arrive at the same moment, so the last stretch is
+                // still a straight line (an axis finishing early is what makes a shot "hook" at the end).
+                let left = [Double(to.pan - predicted.pan), Double(to.tilt - predicted.tilt), Double(to.zoom - predicted.zoom)]
+                var speeds = [towardB(approach.pan, 0), towardB(approach.tilt, 1), towardB(approach.zoom, 2)]
+                for i in 0..<3 where arrived[i] { speeds[i] = 0 }
+                let finishTime = (0..<3).map { speeds[$0] != 0 ? abs(left[$0] / speeds[$0]) : 0 }.max() ?? 0
+                if finishTime > 0 {
+                    for i in 0..<3 where speeds[i] != 0 { speeds[i] = left[i] / finishTime }
+                }
+                send(MotionMath.Velocity(pan: map.step(.pan, for: speeds[0]), tilt: map.step(.tilt, for: speeds[1]),
+                                         zoom: map.step(.zoom, for: speeds[2])))
             } else {
                 // Pace changes gradually (at most 1.5 per second, 3% per tick), so adjustments never show as a bump.
                 for i in 0..<3 {
                     let d = paceTarget[i] - pace[i], cap = 1.5 * interval
                     pace[i] += min(max(d, -cap), cap)
                 }
-                let rate = duration > 0 ? easing.slope(p) / duration : 0
-                send(MotionMath.Velocity(pan: map.step(.pan, for: journey[0] * rate * pace[0]),
-                                         tilt: map.step(.tilt, for: journey[1] * rate * pace[1]),
-                                         zoom: map.step(.zoom, for: journey[2] * rate * pace[2])))
+                let v = plannedVelocity(p)
+                var speeds = (0..<3).map { arrived[$0] ? 0 : towardB(v[$0] * pace[$0], $0) }
+                // Never faster than the axis can still stop from before B: an axis may be slowed here, but it
+                // can't arrive with speed left and coast past B (which the landing would then pull back).
+                if let predicted {
+                    let brake = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
+                    let limits = [brake.pan, brake.tilt, brake.zoom]
+                    for i in 0..<3 where abs(journey[i]) >= (i == 2 ? 200 : 24) {
+                        let cap = abs(towardB(limits[i], i))
+                        if abs(speeds[i]) > cap { speeds[i] = speeds[i] > 0 ? cap : -cap }
+                    }
+                }
+                send(MotionMath.Velocity(pan: map.step(.pan, for: speeds[0]),
+                                         tilt: map.step(.tilt, for: speeds[1]),
+                                         zoom: map.step(.zoom, for: speeds[2])))
             }
             tick += 1
             await Self.sleep(until: started.addingTimeInterval(Double(tick) * interval))
