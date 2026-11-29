@@ -1,7 +1,7 @@
 {
 	"$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
 	"Name": "PTZ Flow",
-	"Version": "0.6.0.0",
+	"Version": "0.6.1.0",
 	"Author": "PTZ Flow",
 	"Description": "Smooth PTZ camera moves from PTZ Flow: Ecamm scene and preset keys that light up when live, AI tracking, and Stream Deck + dials for pan, tilt and zoom.",
 	"URL": "https://github.com/ntschetterNY/ptz-flow",

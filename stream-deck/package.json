@@ -1,6 +1,6 @@
 {
   "name": "ptz-flow-stream-deck",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Stream Deck plugin for PTZ Flow: scene and preset keys with live state, and Stream Deck + dials for pan, tilt and zoom.",
   "license": "Apache-2.0",
