@@ -23,6 +23,8 @@ public protocol PTZCamera: AnyObject, Sendable {
     func driveFocus(_ speed: Int)
     /// Stores where the camera is now (position, zoom and focus) in the camera's own preset slot (0-based).
     func storePreset(_ slot: Int)
+    /// The camera's own absolute move with separate pan and tilt speeds (pan 1...24, tilt 1...21).
+    func moveAbsolute(to pose: Pose, panSpeed: Int, tiltSpeed: Int)
 }
 
 public extension PTZCamera {
@@ -31,6 +33,7 @@ public extension PTZCamera {
     func setFocus(_ position: Int) {}
     func driveFocus(_ speed: Int) {}
     func storePreset(_ slot: Int) {}
+    func moveAbsolute(to pose: Pose, panSpeed: Int, tiltSpeed: Int) { moveAbsolute(to: pose, speed: max(panSpeed, tiltSpeed)) }
 }
 
 /// A BirdDog PTZ camera controlled over VISCA-over-IP.
@@ -129,6 +132,14 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     public func setFocus(_ position: Int) {
         client.command(VISCA.focusMode(auto: false))
         client.command(VISCA.focusDirect(position))
+    }
+
+    public func moveAbsolute(to pose: Pose, panSpeed: Int, tiltSpeed: Int) {
+        lock.lock(); defer { lock.unlock() }
+        lastPanTilt = (Int.min, Int.min)
+        client.command(VISCA.absolutePanTilt(pan: pose.pan, tilt: pose.tilt, panSpeed: panSpeed, tiltSpeed: tiltSpeed))
+        client.command(VISCA.zoomDirect(pose.zoom))
+        lastZoomSpeed = Int.min
     }
 
     public func storePreset(_ slot: Int) {

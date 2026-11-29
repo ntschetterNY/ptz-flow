@@ -24,6 +24,21 @@ public struct Pose: Codable, Equatable, Sendable {
     }
 }
 
+/// How a move is driven.
+public enum MotionStyle: String, Codable, CaseIterable, Sendable {
+    /// PTZ Flow streams speed commands along the curve (the time and curve settings apply).
+    case glide
+    /// The camera's own move to the point, at a fixed speed, like a camera preset recall.
+    case camera
+
+    public var label: String {
+        switch self {
+        case .glide: return "PTZ Flow glide"
+        case .camera: return "Camera's own move"
+        }
+    }
+}
+
 /// A programmed move: optional start point, an end point, a duration and an easing curve.
 public struct Move: Codable, Identifiable, Equatable, Sendable {
     public var id: String
@@ -44,9 +59,14 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
     /// The camera's own preset number (1 = first slot) this shot is also stored in, so other software that
     /// recalls camera presets (Ecamm's BirdDog control, the BirdDog web page) can go to it too.
     public var cameraPreset: Int?
+    /// Glide (app-driven curve) or the camera's own move.
+    public var motion: MotionStyle
+    /// Speed for the camera's own move, 1 (slowest) ... 24.
+    public var cameraSpeed: Int
 
     public init(id: String, name: String, ecammScene: String? = nil, start: Pose? = nil, end: Pose, duration: Double,
-                easing: Easing, trackAfterArriving: Bool = false, focus: Int? = nil, cameraPreset: Int? = nil) {
+                easing: Easing, trackAfterArriving: Bool = false, focus: Int? = nil, cameraPreset: Int? = nil,
+                motion: MotionStyle = .glide, cameraSpeed: Int = 12) {
         self.id = id
         self.name = name
         self.ecammScene = ecammScene
@@ -57,6 +77,8 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         self.trackAfterArriving = trackAfterArriving
         self.focus = focus
         self.cameraPreset = cameraPreset
+        self.motion = motion
+        self.cameraSpeed = cameraSpeed
     }
 
     // Older saved moves don't have every field; fill in defaults instead of throwing the file away.
@@ -72,6 +94,8 @@ public struct Move: Codable, Identifiable, Equatable, Sendable {
         trackAfterArriving = try c.decodeIfPresent(Bool.self, forKey: .trackAfterArriving) ?? false
         focus = try c.decodeIfPresent(Int.self, forKey: .focus)
         cameraPreset = try c.decodeIfPresent(Int.self, forKey: .cameraPreset)
+        motion = (try? c.decodeIfPresent(MotionStyle.self, forKey: .motion)) ?? .glide
+        cameraSpeed = try c.decodeIfPresent(Int.self, forKey: .cameraSpeed) ?? 12
     }
 
     /// A new, empty move, ready for its points to be captured.

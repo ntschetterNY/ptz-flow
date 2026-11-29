@@ -222,21 +222,40 @@ struct MoveSettings: View {
                 .help("Glide straight to the end point")
             }
 
-            HStack {
-                Text("Time").font(.caption)
-                Slider(value: $move.duration, in: 0.5...30, step: 0.5, onEditingChanged: { editing in
-                    if !editing { model.saveMoves() }
-                })
-                Text("\(move.duration, specifier: "%.1f") s").font(.caption).monospacedDigit().frame(width: 40, alignment: .trailing)
+            Picker("Motion", selection: $move.motion) {
+                ForEach(MotionStyle.allCases, id: \.self) { Text($0.label).tag($0) }
             }
-
-            HStack {
-                Picker("Curve", selection: $move.easing) {
-                    ForEach(Easing.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .onChange(of: move.easing) { _, _ in model.saveMoves() }
-            }
+            .pickerStyle(.segmented)
             .font(.caption)
+            .onChange(of: move.motion) { _, _ in model.saveMoves() }
+            .help("PTZ Flow glide: the app steers the camera along a curve. Camera's own move: the BirdDog moves itself, like a preset recall. Try both and keep whichever looks better on air.")
+
+            if move.motion == .camera {
+                HStack {
+                    Text("Speed").font(.caption)
+                    Slider(value: Binding(get: { Double(move.cameraSpeed) }, set: { move.cameraSpeed = Int($0.rounded()) }),
+                           in: 1...24, step: 1, onEditingChanged: { editing in
+                        if !editing { model.saveMoves() }
+                    })
+                    Text("\(move.cameraSpeed)").font(.caption).monospacedDigit().frame(width: 40, alignment: .trailing)
+                }
+            } else {
+                HStack {
+                    Text("Time").font(.caption)
+                    Slider(value: $move.duration, in: 0.5...30, step: 0.5, onEditingChanged: { editing in
+                        if !editing { model.saveMoves() }
+                    })
+                    Text("\(move.duration, specifier: "%.1f") s").font(.caption).monospacedDigit().frame(width: 40, alignment: .trailing)
+                }
+
+                HStack {
+                    Picker("Curve", selection: $move.easing) {
+                        ForEach(Easing.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    .onChange(of: move.easing) { _, _ in model.saveMoves() }
+                }
+                .font(.caption)
+            }
 
             TextField("Ecamm scene that triggers it (optional)", text: Binding(
                 get: { move.ecammScene ?? "" },
