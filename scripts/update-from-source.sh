@@ -5,7 +5,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-git pull --ff-only
+# Always update from main (the auto-updater compares the app with origin/main).
+git checkout -q main 2>/dev/null || true
+git pull --ff-only origin main
 TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
 scripts/build-app.sh ${TAG:+"$TAG"}
 

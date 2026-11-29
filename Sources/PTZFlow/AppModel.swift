@@ -57,6 +57,7 @@ final class AppModel: ObservableObject {
     private var moveTask: Task<Void, Never>?
     private var server: ControlServer?
     private var updateTimer: Timer?
+    let autoUpdater = AutoUpdater()
 
     init() {
         moves = store.load()
@@ -71,6 +72,10 @@ final class AppModel: ObservableObject {
         startServer()
         if !cameraHost.isEmpty { connect() }
         Task { await checkForUpdates() }
+        // Opening the app is a safe moment to update (nothing is on air yet).
+        if autoUpdater.enabled {
+            autoUpdater.check(install: true) { [weak self] text in self?.addLog(text) }
+        }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
             Task { await self?.checkForUpdates() }
         }
@@ -84,9 +89,14 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(host, forKey: "cameraHost")
         let cam = BirdDogCamera(host: host)
         camera = cam
-        let engine = MoveEngine(camera: cam, calibration: Self.loadCalibration())
+        let calibration = Self.loadCalibration()
+        let map = UserDefaults.standard.data(forKey: "speedMap").flatMap { try? JSONDecoder().decode(SpeedMap.self, from: $0) }
+        let engine = MoveEngine(camera: cam, calibration: calibration, speedMap: map)
         engine.onCalibrationLearned = { c in
             if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: "motionCalibration") }
+        }
+        engine.onSpeedMapLearned = { m in
+            if let data = try? JSONEncoder().encode(m) { UserDefaults.standard.set(data, forKey: "speedMap") }
         }
         self.engine = engine
         Task {
@@ -225,6 +235,18 @@ final class AppModel: ObservableObject {
         camera.onePushFocus()
         try? await Task.sleep(nanoseconds: 1_500_000_000) // the lens takes about a second to find focus
     }
+
+    /// Forgets what the app has learned about this camera's speeds and starts again from the defaults.
+    func relearnCameraSpeeds() {
+        UserDefaults.standard.removeObject(forKey: "speedMap")
+        UserDefaults.standard.removeObject(forKey: "motionCalibration")
+        engine?.calibration = MotionCalibration()
+        engine?.speedMap = SpeedMap()
+        addLog("Forgot the learned camera speeds. The next few moves will re-learn them.")
+    }
+
+    /// How many speed readings the app has learned from so far.
+    var learnedSamples: Int { engine?.speedMap.samples.reduce(0, +) ?? 0 }
 
     /// Turns the focus ring a little (the Nearer / Farther buttons). Switches to manual focus.
     func nudgeFocus(farther: Bool) {

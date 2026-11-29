@@ -3,10 +3,12 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var updater: AutoUpdater
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.showUpdateBanner, let release = model.availableUpdate {
+            AutoUpdateBanner()
+            if !updater.isUpdating, model.showUpdateBanner, let release = model.availableUpdate {
                 UpdateBanner(release: release, releasesPage: model.updateChecker.releasesPage) {
                     model.updateDismissed = true
                 }
@@ -56,6 +58,33 @@ struct UpdateBanner: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(Color.blue.opacity(0.15))
+    }
+}
+
+/// Shows an update in progress (or why it couldn't run).
+struct AutoUpdateBanner: View {
+    @EnvironmentObject var updater: AutoUpdater
+
+    var body: some View {
+        switch updater.state {
+        case let .updating(text):
+            bar(icon: "arrow.triangle.2.circlepath", color: .blue, text: text)
+        case let .failed(text):
+            bar(icon: "exclamationmark.triangle.fill", color: .orange, text: text + " You can still run scripts/update-from-source.sh.")
+        default:
+            EmptyView()
+        }
+    }
+
+    private func bar(icon: String, color: Color, text: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundStyle(color)
+            Text(text).font(.callout)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(color.opacity(0.15))
     }
 }
 
@@ -432,6 +461,21 @@ struct SideColumn: View {
                 }
             }
 
+            GroupBox("Updates") {
+                UpdateSettings()
+            }
+
+            GroupBox("Motion learning") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Every glide watches how the camera really moves and corrects its speed table, so moves get smoother on their own. Run each move two or three times to train it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Re-learn camera speeds") { model.relearnCameraSpeeds() }
+                        .font(.caption)
+                        .help("Forget what has been learned and start again (use after a firmware update or a different camera)")
+                }
+            }
+
             GroupBox("Stream Deck") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Point a Web Requests key at:").font(.caption)
@@ -638,6 +682,37 @@ struct TrackingPanel: View {
                 Slider(value: value, in: range)
                 Text(right).font(.caption2).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+struct UpdateSettings: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var updater: AutoUpdater
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Update automatically when PTZ Flow opens", isOn: $updater.enabled)
+                .font(.caption)
+            HStack {
+                Text(status).font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Button("Update now") {
+                    updater.check(install: true) { text in model.addLog(text) }
+                }
+                .font(.caption)
+                .disabled(updater.isUpdating || updater.sourceDir == nil)
+            }
+        }
+    }
+
+    private var status: String {
+        switch updater.state {
+        case .idle: return "Version \(AppVersion.running)"
+        case .checking: return "Checking GitHub…"
+        case .upToDate: return "Up to date (\(AppVersion.running))"
+        case .updating: return "Updating…"
+        case .failed(let text), .unavailable(let text): return text
         }
     }
 }
