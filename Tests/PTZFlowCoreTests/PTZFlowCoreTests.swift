@@ -696,14 +696,18 @@ final class StraightPathTests: XCTestCase {
         let engine = MoveEngine(camera: cam, calibration: c)
         let to = Pose(pan: 900, tilt: -500, zoom: 8000)
         let path = FramePath(from: .home, to: to)
-        let sampler = Task { () -> (reversed: Bool, overshoot: Bool, apart: Double) in
-            var reversed = false, overshoot = false, apart = 0.0
+        let sampler = Task { () -> (reversed: String, overshoot: String, apart: Double) in
+            var reversed = "", overshoot = ""
+            var apart = 0.0
             var last = cam.pose
             while !Task.isCancelled {
                 let q = cam.pose
-                if q.pan < last.pan - 2 || q.tilt > last.tilt + 2 || q.zoom < last.zoom - 16 { reversed = true }
-                if q.pan > to.pan + c.settleTolerance || q.tilt < to.tilt - c.settleTolerance
-                    || q.zoom > to.zoom + c.settleTolerance * 8 { overshoot = true }
+                if q.pan < last.pan - 2 { reversed += " pan \(last.pan)->\(q.pan)" }
+                if q.tilt > last.tilt + 2 { reversed += " tilt \(last.tilt)->\(q.tilt)" }
+                if q.zoom < last.zoom - 16 { reversed += " zoom \(last.zoom)->\(q.zoom)" }
+                if q.pan > to.pan + c.settleTolerance { overshoot += " pan \(q.pan)" }
+                if q.tilt < to.tilt - c.settleTolerance { overshoot += " tilt \(q.tilt)" }
+                if q.zoom > to.zoom + c.settleTolerance * 8 { overshoot += " zoom \(q.zoom)" }
                 let along = path.progress(of: q).compactMap { $0 }
                 if let lo = along.min(), let hi = along.max(), lo > 0.1, hi < 0.9 { apart = max(apart, hi - lo) }
                 last = q
@@ -716,8 +720,8 @@ final class StraightPathTests: XCTestCase {
         sampler.cancel()
         let r = await sampler.value
         XCTAssertEqual(outcome, .arrived)
-        XCTAssertFalse(r.reversed, "an axis moved back toward A")
-        XCTAssertFalse(r.overshoot, "an axis went past B")
+        XCTAssertEqual(r.reversed, "", "an axis moved back toward A")
+        XCTAssertEqual(r.overshoot, "", "an axis went past B")
         XCTAssertLessThan(r.apart, 0.2, "the axes drifted apart by \(r.apart)")
     }
 }

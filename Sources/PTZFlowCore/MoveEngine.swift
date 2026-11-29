@@ -628,14 +628,20 @@ public final class MoveEngine: @unchecked Sendable {
                 }
             }
 
-            if p >= 1 {
-                // Finish: steady deceleration onto the end point, from a lag-compensated position estimate.
-                guard let reading = latest.value else { break }
-                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5)
+            // Where the camera is now: the last reading moved on by the speed it was running at since then
+            // (plus motor lag), so stopping decisions aren't made on a stale position.
+            var predicted: Pose?
+            if let reading = latest.value {
+                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5) + c.latency
                 func ahead(_ a: SpeedMap.Axis) -> Int {
                     Int((coord(reading.pose, a) + map.speed(a, step: Double(stepOf(lastCmd, a))) * age).rounded())
                 }
-                let predicted = Pose(pan: ahead(.pan), tilt: ahead(.tilt), zoom: ahead(.zoom))
+                predicted = Pose(pan: ahead(.pan), tilt: ahead(.tilt), zoom: ahead(.zoom))
+            }
+
+            if p >= 1 {
+                // Finish: steady deceleration onto the end point, from a lag-compensated position estimate.
+                guard let predicted else { break }
                 if MotionMath.isOnTarget(predicted, to, tolerance: c.settleTolerance) || elapsed > duration + 3 { break }
                 let approach = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
                 // Only toward B, and every axis timed to arrive at the same moment, so the last stretch is
@@ -656,7 +662,17 @@ public final class MoveEngine: @unchecked Sendable {
                     pace[i] += min(max(d, -cap), cap)
                 }
                 let v = plannedVelocity(p)
-                let speeds = (0..<3).map { arrived[$0] ? 0 : towardB(v[$0] * pace[$0], $0) }
+                var speeds = (0..<3).map { arrived[$0] ? 0 : towardB(v[$0] * pace[$0], $0) }
+                // Never faster than the axis can still stop from before B: an axis may be slowed here, but it
+                // can't arrive with speed left and coast past B (which the landing would then pull back).
+                if let predicted {
+                    let brake = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
+                    let limits = [brake.pan, brake.tilt, brake.zoom]
+                    for i in 0..<3 where abs(journey[i]) >= (i == 2 ? 200 : 24) {
+                        let cap = abs(towardB(limits[i], i))
+                        if abs(speeds[i]) > cap { speeds[i] = speeds[i] > 0 ? cap : -cap }
+                    }
+                }
                 send(MotionMath.Velocity(pan: map.step(.pan, for: speeds[0]),
                                          tilt: map.step(.tilt, for: speeds[1]),
                                          zoom: map.step(.zoom, for: speeds[2])))
