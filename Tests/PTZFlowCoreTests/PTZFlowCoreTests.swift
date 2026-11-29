@@ -568,6 +568,28 @@ final class SpeedAndFocusTests: XCTestCase {
         XCTAssertEqual(VISCA.presetSet(2), [0x81, 0x01, 0x04, 0x3F, 0x01, 0x02, 0xFF])
     }
 
+    func testCameraMoveSplitsSpeedsSoBothAxesArriveTogether() {
+        let s = MotionMath.splitSpeeds(from: .home, to: Pose(pan: 1000, tilt: 250, zoom: 0), speed: 16)
+        XCTAssertEqual(s.pan, 16)
+        XCTAssertEqual(s.tilt, 4)
+        let t = MotionMath.splitSpeeds(from: .home, to: Pose(pan: 10, tilt: 900, zoom: 0), speed: 24)
+        XCTAssertEqual(t.tilt, 21)
+        XCTAssertEqual(t.pan, 1)
+    }
+
+    func testCameraStyleMoveArrives() async {
+        let cam = SimulatedCamera()
+        let engine = MoveEngine(camera: cam)
+        let move = Move(id: "n", name: "n", end: Pose(pan: 300, tilt: -100, zoom: 2000), duration: 3, easing: .swift,
+                        motion: .camera, cameraSpeed: 12)
+        let outcome = await engine.perform(move)
+        XCTAssertEqual(outcome, .arrived)
+        XCTAssertTrue(cam.glideSpeeds.isEmpty, "the camera's own move sends no speed stream")
+        let back = try? JSONDecoder().decode(Move.self, from: JSONEncoder().encode(move))
+        XCTAssertEqual(back?.motion, .camera)
+        XCTAssertEqual(back?.cameraSpeed, 12)
+    }
+
     func testFocusBytes() {
         XCTAssertEqual(VISCA.focusDirect(0x1234), [0x81, 0x01, 0x04, 0x48, 0x01, 0x02, 0x03, 0x04, 0xFF])
         XCTAssertEqual(VISCA.focusDrive(speed: 2), [0x81, 0x01, 0x04, 0x08, 0x22, 0xFF])

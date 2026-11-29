@@ -149,6 +149,19 @@ public enum MotionMath {
                 Double(to.zoom - from.zoom) * rates[2], held)
     }
 
+    /// Pan and tilt speeds for the camera's own absolute move, scaled so the shorter axis arrives with the
+    /// longer one instead of finishing early (which looks like a dog-leg).
+    public static func splitSpeeds(from: Pose, to: Pose, speed: Int) -> (pan: Int, tilt: Int) {
+        let top = min(max(speed, 1), 24)
+        let dp = Double(abs(to.pan - from.pan)), dt = Double(abs(to.tilt - from.tilt))
+        guard dp > 0 || dt > 0 else { return (top, min(top, 21)) }
+        if dp >= dt {
+            return (top, min(max(Int((Double(top) * dt / dp).rounded()), 1), 21))
+        }
+        let tilt = min(top, 21)
+        return (min(max(Int((Double(tilt) * dp / dt).rounded()), 1), 24), tilt)
+    }
+
     /// The finish: each axis heads for the end point and slows down at a steady rate, so it arrives with
     /// no speed left (no hard stop), and very small gaps close gently instead of overshooting.
     public static func approach(from p: Pose, to t: Pose, calibration c: MotionCalibration) -> Velocity {
@@ -303,6 +316,11 @@ public final class MoveEngine: @unchecked Sendable {
     /// Runs a whole move. Most moves are just "go to the end point"; a start point (A) is optional.
     @discardableResult
     public func perform(_ move: Move, progress: @escaping @Sendable (Double) -> Void = { _ in }) async -> Outcome {
+        if move.motion == .camera {
+            let outcome = await cameraMove(to: move.end, speed: move.cameraSpeed, progress: progress)
+            progress(1)
+            return outcome
+        }
         guard var current = await readPose() else {
             camera.moveAbsolute(to: move.end, speed: calibration.blindSpeed)
             progress(1)
@@ -362,6 +380,34 @@ public final class MoveEngine: @unchecked Sendable {
         }
         camera.stopAll()
         return await readPose() ?? last
+    }
+
+    /// The camera's own move to `pose`, like a preset recall: pan and tilt speeds are split so both arrive
+    /// together, zoom goes at the lens's own speed. Waits until it's there.
+    @discardableResult
+    public func cameraMove(to pose: Pose, speed: Int, timeout: TimeInterval = 30,
+                           progress: @escaping @Sendable (Double) -> Void = { _ in }) async -> Outcome {
+        guard let from = await readPose() else {
+            camera.moveAbsolute(to: pose, speed: speed)
+            return .sentWithoutFeedback
+        }
+        let s = MotionMath.splitSpeeds(from: from, to: pose, speed: speed)
+        camera.moveAbsolute(to: pose, panSpeed: s.pan, tiltSpeed: s.tilt)
+        let started = Date()
+        var last: Pose?
+        var still = 0
+        let total = max(Double(abs(pose.pan - from.pan) + abs(pose.tilt - from.tilt)) + Double(abs(pose.zoom - from.zoom)) / 8, 1)
+        while !Task.isCancelled, Date().timeIntervalSince(started) < timeout {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard let p = await camera.readPose() else { continue }
+            let left = Double(abs(pose.pan - p.pan) + abs(pose.tilt - p.tilt)) + Double(abs(pose.zoom - p.zoom)) / 8
+            progress(min(max(1 - left / total, 0), 0.99))
+            if MotionMath.isOnTarget(p, pose, tolerance: calibration.settleTolerance) { return .arrived }
+            still = (p == last) ? still + 1 : 0
+            last = p
+            if still >= 8 { return .stoppedShort(p) } // stopped moving for 0.8 s short of the point
+        }
+        return Task.isCancelled ? .cancelled : .stoppedShort(last ?? pose)
     }
 
     /// Straight to `pose` at the camera's top speed, no easing (used by Turn On). Waits until it's there.
