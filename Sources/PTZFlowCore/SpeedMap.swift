@@ -37,6 +37,18 @@ public struct SpeedMap: Codable, Equatable, Sendable {
         }
     }
 
+    /// Replaces an axis's table (for example with the motion test's measurements).
+    public mutating func setValues(_ a: Axis, _ v: [Double]) {
+        guard v.count == Self.anchors(a).count else { return }
+        set(a, v)
+    }
+
+    /// Multiplies every speed on an axis (the whole table was off by the same factor).
+    public mutating func scale(_ a: Axis, by factor: Double) {
+        guard factor.isFinite, factor > 0 else { return }
+        set(a, values(a).map { $0 * factor })
+    }
+
     private mutating func set(_ a: Axis, _ v: [Double]) {
         switch a {
         case .pan: pan = v

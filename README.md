@@ -49,8 +49,14 @@ The left side is split: four **preset tiles** on top (each shows a picture of wh
 1. Jog the camera to the shot and press **Save end point**. That also grabs the tile's picture.
 2. Pick a time and a curve. **Swift** is the quick one: it speeds up and slows down smoothly but doesn't crawl at the end. **Silk** is softer and slower to settle.
    To keep a scene's focus, get the shot sharp (**Refocus now**, or **Nearer** / **Farther**) and press **Save focus**. That move then goes to exactly that focus every time instead of autofocusing on arrival.
-3. Click the tile (or press **Go**) to glide there. Every move finishes with the camera's own exact position move, so it always lands on the saved point.
+3. Click the tile (or press **Go**) to glide there. If the glide ends a few units off, it rolls in slowly at one steady speed; only a big miss uses the camera's own position move.
 4. Optionally type the Ecamm scene name, and tick *Start AI tracking when it arrives* for shots like the sermon. A start point is optional and tucked away; most moves don't need one.
+
+### Motion test and move records
+
+Under **Motion**, press **Run motion test** once, off-air. For about a minute and a half the camera moves around where it is and then comes back. The test measures every speed step's real speed, how long the camera takes to change speed, whether it holds a steady speed, how far it coasts after stopping, and whether zoom changes pan speed. PTZ Flow then plans every glide from those numbers. The report is saved to `~/Library/Logs/PTZ Flow/`.
+
+Every glide is also recorded (each speed command and each position reading) as a CSV in `~/Library/Logs/PTZ Flow/Moves/`, and the app shows a one-line verdict for the last move: jerks, how much the speed wobbled, how far it got from the plan, and where it ended.
 
 ### Stream Deck setup (Stream Deck → PTZ Flow → Ecamm + camera)
 
