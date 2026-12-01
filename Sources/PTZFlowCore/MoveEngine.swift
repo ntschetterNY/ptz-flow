@@ -41,8 +41,11 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
     /// Off by default: on the real camera the waiting showed up as the whole shot stopping mid-move and
     /// then lurching to catch up. Each axis still adapts its speed live, so they stay close anyway.
     public var syncAxes: Bool = false
-    /// Command rate in Hz.
+    /// Command rate in Hz (used by tracking and the older shaping helpers).
     public var tickRate: Double = 20
+    /// How often a glide may change its speed command (seconds). The camera needs time to reach each new
+    /// speed; changing it faster than that stacks changes on top of each other.
+    public var holdTime: Double = 0.1
 
     public init() {}
 
@@ -70,6 +73,7 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
         settleTolerance = v(.settleTolerance, d.settleTolerance)
         syncAxes = v(.syncAxes, d.syncAxes)
         tickRate = v(.tickRate, d.tickRate)
+        holdTime = v(.holdTime, d.holdTime)
     }
 
     /// An older saved calibration brought up to the current limits, keeping only the learned speed conversions.
@@ -308,6 +312,39 @@ public struct AxisShaper: Sendable {
     }
 }
 
+/// Picks the speed step for one axis during a glide, changing it as little as possible: no dithering, no
+/// flicker between neighbouring steps, and no speeding up straight after slowing down (or the reverse).
+public struct SteadyStepper: Sendable {
+    public let limit: Int
+    /// A change in the opposite sense to the last one (faster after slower, or slower after faster) waits at
+    /// least this long, so the speed can't wobble up and down.
+    public var reverseGap: Double = 0.35
+    public private(set) var step = 0
+    private var lastSense = 0
+    private var lastChange = -Double.infinity
+
+    public init(limit: Int) { self.limit = limit }
+
+    /// `wanted` is the fractional step the plan asks for; `now` is seconds since the move started.
+    public mutating func next(_ wanted: Double, now: Double) -> Int {
+        guard wanted.isFinite else { return step }
+        var target = min(max(Int(wanted.rounded()), -limit), limit)
+        // Slower than about a third of a step: stop. Between that and one step: one step (never pulse 0/1).
+        if abs(wanted) < 0.35 { target = 0 } else if target == 0 { target = wanted > 0 ? 1 : -1 }
+        // Stay on the current step until the plan has really moved on (0.6 of a step, or 2% at high steps).
+        if target != 0, step != 0, (target > 0) == (step > 0), abs(wanted - Double(step)) < max(0.6, abs(wanted) * 0.02) {
+            return step
+        }
+        guard target != step else { return step }
+        let sense = abs(target) > abs(step) ? 1 : -1
+        if target != 0, lastSense != 0, sense != lastSense, now - lastChange < reverseGap { return step }
+        lastSense = sense
+        lastChange = now
+        step = target
+        return step
+    }
+}
+
 /// Plays moves on a camera: a smooth glide by streaming small speed commands along the easing curve,
 /// then a guaranteed landing with the camera's own absolute-position move, so it always ends exactly on the
 /// saved end point even when the speed calibration is off.
@@ -320,6 +357,10 @@ public final class MoveEngine: @unchecked Sendable {
     public var speedMap: SpeedMap
     /// Called after a move has refined the speed map, so the app can save it.
     public var onSpeedMapLearned: (@Sendable (SpeedMap) -> Void)?
+    /// Called after every glide with its full record (commands and readings), so the app can save and judge it.
+    public var onTrace: (@Sendable (MoveTrace) -> Void)?
+    /// The last glide's record.
+    public private(set) var lastTrace: MoveTrace?
 
     public enum Outcome: Equatable, Sendable {
         case arrived
@@ -358,7 +399,7 @@ public final class MoveEngine: @unchecked Sendable {
             await glide(from: current, to: move.end, duration: move.duration, easing: move.easing, progress: progress)
         }
         if Task.isCancelled { camera.stopAll(); return .cancelled }
-        let outcome = await land(on: move.end)
+        let outcome = await settle(on: move.end)
         progress(1)
         return outcome
     }
@@ -469,171 +510,135 @@ public final class MoveEngine: @unchecked Sendable {
         return nil
     }
 
-    /// The self-healing glide.
+    /// The steady glide (0.11).
     ///
-    /// 1. Plan: each axis follows the easing curve from start to end in the move's time.
-    /// 2. Feed-forward: the planned speed is turned into a speed step through the learned SpeedMap, so the
-    ///    camera is asked for what really produces that speed on this head (not a linear guess).
-    /// 3. Watch: position readings arrive on their own beat. Whenever an axis was held at one step between two
-    ///    readings, its real speed at that step is measured and the SpeedMap is corrected, during the move.
-    /// 4. Pace: if an axis is behind or ahead of its plan, its speed is scaled up or down a little, with that
-    ///    scale itself changing slowly. Nothing ever stops, waits or reverses mid-move, which is what made the
-    ///    old corrections look jerky.
-    /// 5. Finish: whatever is left glides in on a steady deceleration onto the end point.
+    /// Earlier versions streamed a new speed 20 times a second and kept correcting it from position readings.
+    /// Every correction is itself a speed change, and with the camera's own lag those corrections chased each
+    /// other, so the shot surged and stalled. This one works the other way round:
+    ///
+    /// 1. Plan: each axis follows the easing curve. Every `holdTime` (0.1 s) the average speed the plan needs
+    ///    for that slice is turned into a step through the SpeedMap (measured by the motion test, refined by
+    ///    every move).
+    /// 2. Few, calm commands: a step only changes when the plan really needs a different one, never flips back
+    ///    and forth, and is never dithered.
+    /// 3. Self-healing, gently: about twice a second through the middle of the move, it works out how fast the
+    ///    camera has really been going compared with what the map promised, and rescales the rest of the
+    ///    journey so it still ends on the point. The rescale itself changes slowly.
+    /// 4. After the move, the recorded readings refine the SpeedMap, so the next move needs less rescaling.
     func glide(from: Pose, to: Pose, duration: Double, easing: Easing, progress: @Sendable (Double) -> Void) async {
-        var c = calibration
-        c.latency = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
-        let interval = 1.0 / max(c.tickRate, 1)
-        var shaper = AxisShaper(calibration: c)
+        let c = calibration
+        let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
+        let hold = min(max(c.holdTime, 0.04), 0.5)
+        let map = speedMap
         var learner = CalibrationLearner(start: from)
-        var map = speedMap
+        var trace = MoveTrace(from: from, to: to, duration: duration, easing: easing, lag: lag)
         let started = Date()
-        var tick = 0
-
-        let latest = Locked<(pose: Pose, at: Date)?>(nil)
+        let readings = Locked<[MoveTrace.Sample]>([])
         let reader = Task { [camera] in
             while !Task.isCancelled {
                 let asked = Date()
                 if let p = await camera.readPose() {
                     let rtt = Date().timeIntervalSince(asked)
-                    latest.value = (p, asked.addingTimeInterval(rtt / 2))
+                    readings.value.append(MoveTrace.Sample(t: asked.addingTimeInterval(rtt / 2).timeIntervalSince(started), pose: p))
                 }
-                try? await Task.sleep(nanoseconds: 40_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000)
             }
         }
         defer { reader.cancel() }
 
         let axes = SpeedMap.Axis.allCases
-        func coord(_ p: Pose, _ a: SpeedMap.Axis) -> Double {
-            switch a { case .pan: return Double(p.pan); case .tilt: return Double(p.tilt); case .zoom: return Double(p.zoom) }
-        }
-        func stepOf(_ cmd: MotionMath.Command, _ a: SpeedMap.Axis) -> Int {
-            switch a { case .pan: return cmd.panStep; case .tilt: return cmd.tiltStep; case .zoom: return cmd.zoomStep }
-        }
-        let journey = axes.map { coord(to, $0) - coord(from, $0) }
+        let journey = axes.map { trace.journey($0) }
         let minJourney: [Double] = [24, 24, 200]
-        // Speed commands actually sent, with when they took effect (motor lag included).
-        var history: [(at: Date, cmd: MotionMath.Command)] = []
-        var previous: (pose: Pose, at: Date)?
-        var lastUsed: Date?
-        var pace = [1.0, 1.0, 1.0]
-        var paceTarget = [1.0, 1.0, 1.0]
-        var lastCmd = MotionMath.Command(panStep: 0, tiltStep: 0, zoomStep: 0)
+        var steppers = [SteadyStepper(limit: 255), SteadyStepper(limit: 255), SteadyStepper(limit: 15)]
+        var scale = [1.0, 1.0, 1.0]
+        var scaleTarget = [1.0, 1.0, 1.0]
+        var lastCheck = -1.0
 
-        func send(_ v: MotionMath.Velocity) {
-            let cmd = shaper.shape(v, dt: interval)
-            camera.drive(panSpeed: cmd.panStep, tiltSpeed: cmd.tiltStep, zoomSpeed: cmd.zoomStep)
-            learner.commanded(cmd, dt: interval)
-            lastCmd = cmd
-            history.append((at: Date().addingTimeInterval(c.latency), cmd: cmd))
-            if history.count > 200 { history.removeFirst(history.count - 200) }
-        }
-
-        /// What an axis was commanded over [a, b]: its time-weighted mean step and the distance the map
-        /// predicted for that. Nil if the axis stopped, reversed or swung too much to say which step it measured.
-        func window(_ axis: SpeedMap.Axis, from a: Date, to b: Date) -> (step: Double, predicted: Double)? {
-            guard let before = history.last(where: { $0.at <= a }) else { return nil }
-            var segments = [(at: a, step: stepOf(before.cmd, axis))]
-            for h in history where h.at > a && h.at <= b { segments.append((at: h.at, step: stepOf(h.cmd, axis))) }
-            let total = b.timeIntervalSince(a)
-            guard total > 0 else { return nil }
-            var weighted = 0.0, predicted = 0.0
-            for (i, seg) in segments.enumerated() {
-                let end = i + 1 < segments.count ? segments[i + 1].at : b
-                let d = end.timeIntervalSince(seg.at)
-                let s = Double(seg.step)
-                weighted += s * d
-                predicted += (s > 0 ? 1 : s < 0 ? -1 : 0) * map.speed(axis, step: s) * d
+        /// Distance the map says the commands sent so far cover on axis `a` between times x and y.
+        func commanded(_ a: SpeedMap.Axis, from x: Double, to y: Double) -> Double {
+            guard y > x else { return 0 }
+            var total = 0.0
+            for (n, cmd) in trace.commands.enumerated() {
+                let start = max(cmd.t, x)
+                let end = min(n + 1 < trace.commands.count ? trace.commands[n + 1].t : y, y)
+                if end > start { total += map.speed(a, step: Double(MoveTrace.step(cmd, a))) * (end - start) }
             }
-            let steps = segments.map { $0.step }
-            guard let lo = steps.min(), let hi = steps.max(), lo * hi > 0 else { return nil }
-            let mean = weighted / total
-            guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.25 * abs(mean)), predicted != 0 else { return nil }
-            return (mean, predicted)
+            return total
         }
 
+        var k = 0
         while !Task.isCancelled {
-            let elapsed = Date().timeIntervalSince(started)
-            let p = duration > 0 ? min(elapsed / duration, 1) : 1
-            progress(p * 0.97)
+            let t0 = Double(k) * hold
+            guard t0 < duration else { break }
+            let t1 = min(t0 + hold, duration)
+            let pNow = duration > 0 ? t0 / duration : 1
+            progress(pNow * 0.97)
 
-            // Watch: learn from each new reading.
-            if let reading = latest.value, reading.at != lastUsed {
-                lastUsed = reading.at
-                learner.observe(reading.pose)
-                // Measure over at least 0.15 s so a unit or two of reading noise doesn't count as speed.
-                if let prev = previous {
-                    let dt = reading.at.timeIntervalSince(prev.at)
-                    if dt >= 0.15 {
-                        for a in axes {
-                            guard let w = window(a, from: prev.at, to: reading.at) else { continue }
-                            let moved = coord(reading.pose, a) - coord(prev.pose, a)
-                            let enough = a == .zoom ? 40.0 : 6.0
-                            guard abs(moved) >= enough, (moved > 0) == (w.step > 0) else { continue }
-                            // The camera covered moved/predicted of what the map expected; learn that ratio at the mean step.
-                            let step = Int(abs(w.step).rounded())
-                            let measured = map.speed(a, step: Double(step)) * moved / w.predicted
-                            // Learn fast while the map is new, then settle down so one odd reading can't upset it.
-                            let weight = map.samples[a.rawValue] < 10 ? 0.5 : 0.15
-                            map.learn(a, step: step, measured: measured, weight: weight)
-                        }
-                        previous = reading
-                    }
-                } else {
-                    previous = reading
-                }
-                // Pace: compare each axis's progress with the plan at the moment of the reading.
-                if p < 1 {
-                    let then = max(reading.at.timeIntervalSince(started) - c.latency, 0)
-                    let planned = easing.value(duration > 0 ? min(then / duration, 1) : 1)
-                    for (i, a) in axes.enumerated() where abs(journey[i]) >= minJourney[i] {
-                        let actual = (coord(reading.pose, a) - coord(from, a)) / journey[i]
-                        let behind = planned - actual // + means behind the plan
-                        paceTarget[i] = min(max(1 + 4 * behind, 0.5), 1.6)
-                    }
+            if let r = readings.value.last, pNow >= 0.12, pNow < 0.8, t0 - lastCheck >= 0.45 {
+                lastCheck = t0
+                let tau = r.t - lag // the commands this reading reflects were sent up to here
+                for (i, a) in axes.enumerated() where abs(journey[i]) >= minJourney[i] {
+                    let done = MoveTrace.coord(r.pose, a) - MoveTrace.coord(from, a)
+                    let promised = commanded(a, from: 0, to: tau)
+                    guard abs(promised) >= abs(journey[i]) * 0.05, (promised > 0) == (done > 0) || done == 0 else { continue }
+                    // How the camera really compares with the map, on this axis, in this move.
+                    // Within 10% counts as right: the reading's timing isn't exact enough to tell smaller errors.
+                    var m = min(max(done / promised, 0.5), 2)
+                    if abs(m - 1) < 0.1 { m = 1 }
+                    let inFlight = m * commanded(a, from: tau, to: t0)
+                    let leftNeeded = journey[i] - done - inFlight
+                    let leftPlanned = journey[i] * (1 - easing.value(pNow))
+                    guard abs(leftPlanned) > abs(journey[i]) * 0.05 else { continue }
+                    // Position error left over after allowing for the camera's real speed, within 5% left alone.
+                    var r = leftNeeded / leftPlanned
+                    if abs(r - 1) < 0.05 { r = 1 }
+                    let wanted = min(max(r, 0.6), 1.6) / m
+                    if abs(wanted - scaleTarget[i]) > 0.03 { scaleTarget[i] = wanted }
                 }
             }
-
-            if p >= 1 {
-                // Finish: steady deceleration onto the end point, from a lag-compensated position estimate.
-                guard let reading = latest.value else { break }
-                let age = min(max(Date().timeIntervalSince(reading.at), 0), 0.5)
-                func ahead(_ a: SpeedMap.Axis) -> Int {
-                    Int((coord(reading.pose, a) + map.speed(a, step: Double(stepOf(lastCmd, a))) * age).rounded())
-                }
-                let predicted = Pose(pan: ahead(.pan), tilt: ahead(.tilt), zoom: ahead(.zoom))
-                if MotionMath.isOnTarget(predicted, to, tolerance: c.settleTolerance) || elapsed > duration + 3 { break }
-                let u = MotionMath.approachSpeeds(from: predicted, to: to, calibration: c, map: map)
-                send(MotionMath.Velocity(pan: map.step(.pan, for: u.pan), tilt: map.step(.tilt, for: u.tilt),
-                                         zoom: map.step(.zoom, for: u.zoom)))
-            } else {
-                // Pace changes gradually (at most 1.5 per second, 3% per tick), so adjustments never show as a bump.
-                for i in 0..<3 {
-                    let d = paceTarget[i] - pace[i], cap = 1.5 * interval
-                    pace[i] += min(max(d, -cap), cap)
-                }
-                let rate = duration > 0 ? easing.slope(p) / duration : 0
-                send(MotionMath.Velocity(pan: map.step(.pan, for: journey[0] * rate * pace[0]),
-                                         tilt: map.step(.tilt, for: journey[1] * rate * pace[1]),
-                                         zoom: map.step(.zoom, for: journey[2] * rate * pace[2])))
+            var steps = [0, 0, 0]
+            for i in 0..<3 {
+                // The rescale eases in at no more than 1.0 per second, so it never shows as a bump.
+                let cap = 1.0 * hold
+                scale[i] += min(max(scaleTarget[i] - scale[i], -cap), cap)
+                let a = axes[i]
+                let slice = t1 - t0
+                let speed = slice > 0 && duration > 0
+                    ? journey[i] * (easing.value(t1 / duration) - easing.value(t0 / duration)) / slice * scale[i] : 0
+                steps[i] = steppers[i].next(map.step(a, for: speed), now: t0)
             }
-            tick += 1
-            await Self.sleep(until: started.addingTimeInterval(Double(tick) * interval))
-        }
-        reader.cancel()
-        // Ease the speed down rather than cutting it.
-        while !Task.isCancelled, !shaper.isAtRest {
-            let cmd = shaper.shape(MotionMath.Velocity(pan: 0, tilt: 0, zoom: 0), dt: interval)
-            camera.drive(panSpeed: cmd.panStep, tiltSpeed: cmd.tiltStep, zoomSpeed: cmd.zoomStep)
-            learner.commanded(cmd, dt: interval)
-            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            let cmd = MoveTrace.Command(t: Date().timeIntervalSince(started), pan: steps[0], tilt: steps[1], zoom: steps[2])
+            camera.drive(panSpeed: cmd.pan, tiltSpeed: cmd.tilt, zoomSpeed: cmd.zoom)
+            trace.commands.append(cmd)
+            learner.commanded(MotionMath.Command(panStep: cmd.pan, tiltStep: cmd.tilt, zoomStep: cmd.zoom), dt: hold)
+            k += 1
+            await Self.sleep(until: started.addingTimeInterval(Double(k) * hold))
         }
         camera.stopAll()
-        if map != speedMap {
-            speedMap = map
-            onSpeedMapLearned?(map)
+        trace.commands.append(MoveTrace.Command(t: Date().timeIntervalSince(started), pan: 0, tilt: 0, zoom: 0))
+        // Let it come to rest (the camera's own stop ramp) so the trace shows where it really ended.
+        if !Task.isCancelled {
+            let stopAt = Date()
+            var last: Pose?
+            while Date().timeIntervalSince(stopAt) < 1 {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                let p = readings.value.last?.pose
+                if let p, p == last { break }
+                last = p
+            }
         }
-        if !Task.isCancelled, let end = await readPose() {
+        reader.cancel()
+        trace.samples = readings.value
+        lastTrace = trace
+        onTrace?(trace)
+        guard !Task.isCancelled else { return }
+        var refined = speedMap
+        trace.learn(into: &refined)
+        if refined != speedMap {
+            speedMap = refined
+            onSpeedMapLearned?(refined)
+        }
+        if let end = trace.samples.last?.pose {
             learner.observe(end)
             let learned = learner.updated(calibration)
             if learned != calibration {
@@ -641,6 +646,51 @@ public final class MoveEngine: @unchecked Sendable {
                 onCalibrationLearned?(learned)
             }
         }
+    }
+
+    /// Finishes on `target`. Usually the glide already ended within the tolerance and nothing happens. A small
+    /// miss rolls in at one slow, steady speed per axis (one gentle movement, no lurch); only a big miss, or a
+    /// camera that won't report its position, uses the camera's own absolute move.
+    func settle(on target: Pose) async -> Outcome {
+        let c = calibration
+        guard let now = await readPose() else {
+            camera.moveAbsolute(to: target, speed: c.landingSpeed)
+            return .sentWithoutFeedback
+        }
+        if MotionMath.isOnTarget(now, target, tolerance: c.settleTolerance) { return .arrived }
+        let miss = max(abs(now.pan - target.pan), abs(now.tilt - target.tilt), abs(now.zoom - target.zoom) / 8)
+        guard miss <= 400 else { return await land(on: target) }
+        let axes = SpeedMap.Axis.allCases
+        let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03) + 0.04
+        let tolerance = axes.map { Double(c.settleTolerance) * ($0 == .zoom ? 8 : 1) }
+        var steps = axes.enumerated().map { pair -> Int in
+            let (i, a) = pair
+            let e = MoveTrace.coord(target, a) - MoveTrace.coord(now, a)
+            guard abs(e) > tolerance[i] else { return 0 }
+            // Take about 0.8 s, but never faster than a slow pan (150 units/s) or zoom (1500).
+            let speed = min(abs(e) / 0.8, a == .zoom ? 1500 : 150)
+            let step = max(Int(speedMap.step(a, for: speed).rounded()), 1)
+            return e > 0 ? step : -step
+        }
+        camera.drive(panSpeed: steps[0], tiltSpeed: steps[1], zoomSpeed: steps[2])
+        let deadline = Date().addingTimeInterval(3)
+        while !Task.isCancelled, Date() < deadline, steps.contains(where: { $0 != 0 }) {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard let p = await camera.readPose() else { continue }
+            var changed = false
+            for (i, a) in axes.enumerated() where steps[i] != 0 {
+                let e = MoveTrace.coord(target, a) - MoveTrace.coord(p, a)
+                // Stop early by the distance it will still cover during the lag.
+                let ahead = abs(speedMap.speed(a, step: Double(steps[i]))) * lag
+                if abs(e) <= ahead + tolerance[i] / 2 || (e > 0) != (steps[i] > 0) { steps[i] = 0; changed = true }
+            }
+            if changed { camera.drive(panSpeed: steps[0], tiltSpeed: steps[1], zoomSpeed: steps[2]) }
+        }
+        camera.stopAll()
+        if Task.isCancelled { return .cancelled }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        if let p = await readPose(), MotionMath.isOnTarget(p, target, tolerance: c.settleTolerance) { return .arrived }
+        return await land(on: target)
     }
 
     /// Finishes exactly on `target` with the camera's own absolute move at a slow speed. Usually the glide has

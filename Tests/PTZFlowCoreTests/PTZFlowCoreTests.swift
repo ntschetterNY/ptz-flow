@@ -324,30 +324,35 @@ final class CoordinationTests: XCTestCase {
         XCTAssertGreaterThan(r.panVelocity, 0)
     }
 
-    /// Zoom runs twice as fast as calibrated: pan and zoom should still stay at about the same percentage.
+    /// Zoom runs twice as fast as the map thinks. The first move learns that; the next one keeps pan and zoom
+    /// at about the same percentage of their journeys.
     func testPanAndZoomMoveTogether() async {
         let cam = SimulatedCamera()
         cam.zoomScale = 2
         var c = MotionCalibration()
         c.tickRate = 50
-        c.syncAxes = true
         let engine = MoveEngine(camera: cam, calibration: c)
         let to = Pose(pan: 800, tilt: 0, zoom: 6000)
+        let first = await engine.perform(Move(id: "c", name: "c", end: to, duration: 2, easing: .linear))
+        XCTAssertEqual(first, .arrived)
+        let back = Pose(pan: 0, tilt: 0, zoom: 0)
+        let start = cam.pose
         let sampler = Task { () -> Double in
             var worst = 0.0
             while !Task.isCancelled {
                 let q = cam.pose
-                let fp = Double(q.pan) / 800, fz = Double(q.zoom) / 6000
+                let fp = Double(start.pan - q.pan) / Double(start.pan - back.pan)
+                let fz = Double(start.zoom - q.zoom) / Double(start.zoom - back.zoom)
                 if fp > 0.1, fp < 0.9 { worst = max(worst, abs(fp - fz)) }
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
             return worst
         }
-        let outcome = await engine.perform(Move(id: "c", name: "c", end: to, duration: 2, easing: .linear))
+        let outcome = await engine.perform(Move(id: "b", name: "b", end: back, duration: 2, easing: .linear))
         sampler.cancel()
         let worst = await sampler.value
         XCTAssertEqual(outcome, .arrived)
-        XCTAssertLessThan(worst, 0.2, "pan and zoom drifted apart by \(worst)")
+        XCTAssertLessThan(worst, 0.15, "pan and zoom drifted apart by \(worst)")
     }
 }
 
@@ -643,5 +648,103 @@ final class MoveDecodingTests: XCTestCase {
         XCTAssertEqual(moves.first?.trackAfterArriving, false)
         XCTAssertEqual(moves.first?.easing, .gentle)
         XCTAssertNil(moves.first?.focus)
+    }
+}
+
+final class SteadyMotionTests: XCTestCase {
+    /// A plan that hovers around a step boundary must not flip between the two steps.
+    func testStepperDoesNotFlicker() {
+        var st = SteadyStepper(limit: 255)
+        var changes = 0
+        var last = 0
+        for n in 0..<100 {
+            let wanted = 40.5 + (n % 2 == 0 ? 0.3 : -0.3)
+            let out = st.next(wanted, now: Double(n) * 0.1)
+            if out != last { changes += 1; last = out }
+        }
+        XCTAssertLessThanOrEqual(changes, 1)
+    }
+
+    /// Speeding up and then straight away slowing down waits a moment instead of wobbling.
+    func testStepperWaitsBeforeReversing() {
+        var st = SteadyStepper(limit: 255)
+        XCTAssertEqual(st.next(10, now: 0), 10)
+        XCTAssertEqual(st.next(20, now: 0.1), 20)
+        XCTAssertEqual(st.next(12, now: 0.2), 20) // too soon to slow down again
+        XCTAssertEqual(st.next(12, now: 0.5), 12)
+        XCTAssertEqual(st.next(0, now: 0.55), 0) // stopping is always allowed
+    }
+
+    /// With a correct speed map the glide lands without any correction and changes speed only ~10 times a second.
+    func testSteadyGlideIsCalmAndAccurate() async {
+        let cam = SimulatedCamera()
+        var c = MotionCalibration()
+        c.latency = 0
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let move = Move(id: "s", name: "s", end: Pose(pan: 900, tilt: 200, zoom: 4000), duration: 3, easing: .swift)
+        let outcome = await engine.perform(move)
+        XCTAssertEqual(outcome, .arrived)
+        let trace = engine.lastTrace
+        XCTAssertNotNil(trace)
+        if let trace {
+            let a = trace.analysis()
+            XCTAssertLessThanOrEqual(a.speedChangesPerSecond, 10.5)
+            XCTAssertEqual(a.surges, 0, a.summary)
+            XCTAssertFalse(trace.samples.isEmpty)
+            XCTAssertTrue(trace.csv.hasPrefix("time_s,kind"))
+        }
+    }
+
+    func testAnalysisSpotsAStall() {
+        var trace = MoveTrace(from: .home, to: Pose(pan: 1000, tilt: 0, zoom: 0), duration: 4, easing: .linear, lag: 0)
+        var x = 0.0
+        for n in 0...200 {
+            let t = Double(n) * 0.02
+            // Steady 250 units/s, except a stall from 1.6 s to 2.0 s.
+            if n > 0 { x += (t > 1.6 && t < 2.0 ? 20 : 250) * 0.02 }
+            trace.samples.append(.init(t: t, pose: Pose(pan: Int(x.rounded()), tilt: 0, zoom: 0)))
+        }
+        trace.commands = [.init(t: 0, pan: 62, tilt: 0, zoom: 0)]
+        let stalled = trace.analysis()
+        XCTAssertGreaterThanOrEqual(stalled.surges, 1, stalled.summary)
+        XCTAssertFalse(stalled.isSmooth)
+
+        var smooth = trace
+        smooth.samples = (0...200).map { n in .init(t: Double(n) * 0.02, pose: Pose(pan: Int((Double(n) * 0.02 * 250).rounded()), tilt: 0, zoom: 0)) }
+        XCTAssertTrue(smooth.analysis().isSmooth, smooth.analysis().summary)
+    }
+
+    /// A move where the camera went twice as fast as the map said teaches the map.
+    func testTraceTeachesTheSpeedMap() {
+        var map = SpeedMap()
+        let before = map.speed(.pan, step: 50)
+        var trace = MoveTrace(from: .home, to: Pose(pan: 2000, tilt: 0, zoom: 0), duration: 2, easing: .linear, lag: 0)
+        trace.commands = [.init(t: 0, pan: 50, tilt: 0, zoom: 0)]
+        trace.samples = (0...100).map { n in .init(t: Double(n) * 0.02, pose: Pose(pan: Int((Double(n) * 0.02 * before * 2).rounded()), tilt: 0, zoom: 0)) }
+        trace.learn(into: &map)
+        XCTAssertGreaterThan(map.speed(.pan, step: 50), before * 1.3)
+    }
+
+    /// The motion test measures what each step really does and can hand that to the speed map.
+    func testMotionProbeMeasuresSpeeds() async {
+        let cam = SimulatedCamera()
+        cam.speedScale = 1.5
+        let probe = MotionProbe(camera: cam)
+        probe.panSteps = [8, 32, 64]
+        probe.tiltSteps = [8]
+        probe.wideZoom = 1000
+        probe.teleZoom = 3000
+        probe.zoomSteps = [2, 4]
+        probe.minHold = 0.4
+        probe.maxHold = 0.6
+        guard let report = await probe.run() else { return XCTFail("no report") }
+        let pan32 = report.levels(.pan).first { $0.step == 32 }
+        XCTAssertNotNil(pan32)
+        XCTAssertEqual(pan32?.speed ?? 0, 32 * 4 * 1.5, accuracy: 32 * 4 * 1.5 * 0.12)
+        XCTAssertEqual(report.levels(.zoom).count, 2)
+        XCTAssertFalse(report.text.isEmpty)
+        var map = SpeedMap()
+        report.apply(to: &map)
+        XCTAssertEqual(map.speed(.pan, step: 32), 32 * 4 * 1.5, accuracy: 32 * 4 * 1.5 * 0.12)
     }
 }

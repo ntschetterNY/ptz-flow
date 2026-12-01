@@ -465,14 +465,36 @@ struct SideColumn: View {
                 UpdateSettings()
             }
 
-            GroupBox("Motion learning") {
+            GroupBox("Motion") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Every glide watches how the camera really moves and corrects its speed table, so moves get smoother on their own. Run each move two or three times to train it.")
+                    Text("Run the motion test once, off-air (about a minute and a half; the camera moves around and comes back). It measures how this camera really moves, and PTZ Flow plans every glide from that.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Re-learn camera speeds") { model.relearnCameraSpeeds() }
-                        .font(.caption)
-                        .help("Forget what has been learned and start again (use after a firmware update or a different camera)")
+                    HStack {
+                        if model.motionTestRunning {
+                            Button("Stop test") { model.stopMotionTest() }
+                            ProgressView(value: model.motionTestProgress).frame(maxWidth: 120)
+                        } else {
+                            Button("Run motion test") { model.runMotionTest() }
+                        }
+                        Text(model.motionTestStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let summary = model.lastMoveSummary {
+                        Text(summary).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let report = model.motionReport {
+                        ScrollView {
+                            Text(report).font(.caption2.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 160)
+                    }
+                    HStack {
+                        Button("Show reports and move records") { model.showLogsFolder() }
+                        Button("Re-learn camera speeds") { model.relearnCameraSpeeds() }
+                            .help("Forget what has been learned and start again (use after a firmware update or a different camera)")
+                    }
+                    .font(.caption)
                 }
             }
 

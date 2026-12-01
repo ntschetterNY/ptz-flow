@@ -1,0 +1,208 @@
+import Foundation
+
+/// A record of one move: what was planned, every speed command sent, and every position the camera reported.
+///
+/// This is how we can tell from the numbers, not from guessing at video, whether the camera followed the
+/// plan smoothly. The app saves each trace as a CSV in ~/Library/Logs/PTZ Flow/Moves and shows a one-line
+/// verdict for the last move.
+public struct MoveTrace: Codable, Sendable {
+    public struct Sample: Codable, Equatable, Sendable {
+        /// Seconds since the move started (when the camera was at this position).
+        public var t: Double
+        public var pose: Pose
+    }
+
+    public struct Command: Codable, Equatable, Sendable {
+        /// Seconds since the move started (when the command was sent).
+        public var t: Double
+        public var pan: Int
+        public var tilt: Int
+        public var zoom: Int
+    }
+
+    public var startedAt: Date
+    public var from: Pose
+    public var to: Pose
+    public var duration: Double
+    public var easing: Easing
+    /// Motor lag used for the plan (seconds): a command sent at t shows up in the position at about t + lag.
+    public var lag: Double
+    public var samples: [Sample] = []
+    public var commands: [Command] = []
+
+    public init(startedAt: Date = Date(), from: Pose, to: Pose, duration: Double, easing: Easing, lag: Double) {
+        self.startedAt = startedAt
+        self.from = from
+        self.to = to
+        self.duration = duration
+        self.easing = easing
+        self.lag = lag
+    }
+
+    static func coord(_ p: Pose, _ a: SpeedMap.Axis) -> Double {
+        switch a {
+        case .pan: return Double(p.pan)
+        case .tilt: return Double(p.tilt)
+        case .zoom: return Double(p.zoom)
+        }
+    }
+
+    static func step(_ c: Command, _ a: SpeedMap.Axis) -> Int {
+        switch a {
+        case .pan: return c.pan
+        case .tilt: return c.tilt
+        case .zoom: return c.zoom
+        }
+    }
+
+    public func journey(_ a: SpeedMap.Axis) -> Double { Self.coord(to, a) - Self.coord(from, a) }
+
+    /// The axis that moves the most (zoom counts an eighth, since its units are much finer).
+    public var mainAxis: SpeedMap.Axis {
+        SpeedMap.Axis.allCases.max { abs(journey($0)) / ($0 == .zoom ? 8 : 1) < abs(journey($1)) / ($1 == .zoom ? 8 : 1) } ?? .pan
+    }
+
+    /// One row per command or reading, ready for a spreadsheet.
+    public var csv: String {
+        var rows = ["time_s,kind,pan,tilt,zoom,planned_pan,planned_tilt,planned_zoom"]
+        func planned(_ t: Double) -> Pose {
+            from.interpolated(to: to, fraction: easing.value(duration > 0 ? (t - lag) / duration : 1))
+        }
+        var events: [(Double, String)] = []
+        for c in commands { events.append((c.t, String(format: "%.3f,cmd,%d,%d,%d,,,", c.t, c.pan, c.tilt, c.zoom))) }
+        for s in samples {
+            let p = planned(s.t)
+            events.append((s.t, String(format: "%.3f,pos,%d,%d,%d,%d,%d,%d", s.t, s.pose.pan, s.pose.tilt, s.pose.zoom,
+                                       p.pan, p.tilt, p.zoom)))
+        }
+        rows += events.sorted { $0.0 < $1.0 }.map(\.1)
+        return rows.joined(separator: "\n") + "\n"
+    }
+
+    /// The speed the camera really moved at, measured between readings at least `window` seconds apart.
+    /// Returns (mid-time, units per second) pairs.
+    public func measuredSpeeds(_ a: SpeedMap.Axis, window: Double = 0.3) -> [(t: Double, speed: Double)] {
+        var out: [(Double, Double)] = []
+        var j = 0
+        for i in samples.indices {
+            while j < samples.count && samples[j].t - samples[i].t < window { j += 1 }
+            guard j < samples.count else { break }
+            let dt = samples[j].t - samples[i].t
+            out.append(((samples[i].t + samples[j].t) / 2,
+                        (Self.coord(samples[j].pose, a) - Self.coord(samples[i].pose, a)) / dt))
+        }
+        return out
+    }
+
+    /// How smoothly the move followed its plan.
+    public func analysis() -> MoveAnalysis {
+        let a = mainAxis
+        let j = journey(a)
+        var result = MoveAnalysis(axis: a)
+        if let last = samples.last {
+            result.endMiss = max(abs(last.pose.pan - to.pan), abs(last.pose.tilt - to.tilt), abs(last.pose.zoom - to.zoom) / 8)
+        }
+        let span = (commands.last?.t ?? 0) - (commands.first?.t ?? 0)
+        if span > 0 {
+            var changes = 0
+            for (x, y) in zip(commands, commands.dropFirst()) where x.pan != y.pan || x.tilt != y.tilt || x.zoom != y.zoom { changes += 1 }
+            result.speedChangesPerSecond = Double(changes) / span
+        }
+        guard abs(j) >= (a == .zoom ? 200 : 24), duration > 0 else { return result }
+        // Lag: how far behind or ahead of the plan the camera was, as a share of the journey.
+        for s in samples {
+            let planned = easing.value((s.t - lag) / duration)
+            let actual = (Self.coord(s.pose, a) - Self.coord(from, a)) / j
+            if planned > 0.05 && planned < 0.95 { result.worstLag = max(result.worstLag, abs(actual - planned) * 100) }
+        }
+        // Speed vs plan through the middle of the move, where the plan's speed is well above zero.
+        var ratios: [Double] = []
+        for m in measuredSpeeds(a) {
+            let p = (m.t - lag) / duration
+            guard p > 0.15, p < 0.85 else { continue }
+            let plannedSpeed = j * easing.slope(p) / duration
+            guard abs(plannedSpeed) > 1e-6 else { continue }
+            ratios.append(m.speed / plannedSpeed)
+        }
+        guard ratios.count >= 3 else { return result }
+        let mean = ratios.reduce(0, +) / Double(ratios.count)
+        let variance = ratios.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(ratios.count)
+        result.wobble = variance.squareRoot() / max(abs(mean), 1e-6) * 100
+        // A surge is the speed dropping well below the plan and coming back (a stall), or jumping well above it
+        // and coming back (a lurch). Each one is what the eye sees as a jerk.
+        var low = false, high = false
+        for r in ratios {
+            if !low && r < mean * 0.7 { low = true; result.surges += 1 } else if low && r > mean * 0.85 { low = false }
+            if !high && r > mean * 1.3 { high = true; result.surges += 1 } else if high && r < mean * 1.15 { high = false }
+        }
+        return result
+    }
+
+    /// Teaches a SpeedMap what the camera really did in this move: wherever an axis was held near one step
+    /// for a while, the distance it actually covered is compared with what the map predicted.
+    public func learn(into map: inout SpeedMap, settle: Double = 0.15, weight: Double = 0.3) {
+        guard samples.count >= 2, !commands.isEmpty else { return }
+        for a in SpeedMap.Axis.allCases {
+            // Pairs of readings 0.4 s apart that start after the command in force has had time to take effect.
+            var i = 0
+            while i < samples.count {
+                let s0 = samples[i]
+                guard let k = samples.firstIndex(where: { $0.t >= s0.t + 0.4 }) else { break }
+                let s1 = samples[k]
+                defer { i = k }
+                // Commands in force over [s0.t - lag, s1.t - lag].
+                let t0 = s0.t - lag, t1 = s1.t - lag
+                guard let before = commands.last(where: { $0.t <= t0 }) else { continue }
+                // Skip windows right after a change: the camera is still getting to the new speed.
+                let justChanged = commands.indices.contains { n in
+                    n > 0 && commands[n].t > t0 - settle && commands[n].t <= t0 && Self.step(commands[n], a) != Self.step(commands[n - 1], a)
+                }
+                if justChanged { continue }
+                var segments: [(t: Double, step: Int)] = [(t0, Self.step(before, a))]
+                for c in commands where c.t > t0 && c.t <= t1 { segments.append((c.t, Self.step(c, a))) }
+                let steps = segments.map(\.step)
+                guard let lo = steps.min(), let hi = steps.max(), lo * hi > 0 else { continue }
+                var weighted = 0.0, predicted = 0.0
+                for (n, seg) in segments.enumerated() {
+                    let end = n + 1 < segments.count ? segments[n + 1].t : t1
+                    let d = end - seg.t
+                    weighted += Double(seg.step) * d
+                    predicted += map.speed(a, step: Double(seg.step)) * d
+                }
+                let mean = weighted / (t1 - t0)
+                guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
+                let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
+                guard abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (mean > 0) else { continue }
+                let step = Int(abs(mean).rounded())
+                map.learn(a, step: step, measured: map.speed(a, step: Double(step)) * moved / predicted, weight: weight)
+            }
+        }
+    }
+}
+
+/// The verdict on one move, in numbers.
+public struct MoveAnalysis: Codable, Equatable, Sendable {
+    public var axis: SpeedMap.Axis
+    /// Stalls plus lurches in the middle of the move.
+    public var surges = 0
+    /// How much the speed wandered around the plan in the middle of the move (percent, 0 = perfectly even).
+    public var wobble = 0.0
+    /// Furthest the camera got from the planned curve (percent of the journey).
+    public var worstLag = 0.0
+    /// How far from the end point the last reading was (pan/tilt units, zoom counted an eighth).
+    public var endMiss = 0
+    /// How often the speed command changed.
+    public var speedChangesPerSecond = 0.0
+
+    public init(axis: SpeedMap.Axis) { self.axis = axis }
+
+    public var isSmooth: Bool { surges == 0 && wobble < 12 }
+
+    public var summary: String {
+        let verdict = isSmooth ? "Smooth" : (surges > 0 ? "\(surges) jerk\(surges == 1 ? "" : "s")" : "Uneven speed")
+        return String(format: "%@: speed wobble %.0f%%, up to %.0f%% off the plan, ended %d off, %.0f speed changes/s",
+                      verdict, wobble, worstLag, endMiss, speedChangesPerSecond)
+    }
+}
+
+extension SpeedMap.Axis: Codable {}

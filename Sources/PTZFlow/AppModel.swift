@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import PTZFlowCore
 import SwiftUI
@@ -34,6 +35,14 @@ final class AppModel: ObservableObject {
     @Published var updateDismissed = false
     @Published private(set) var log: [String] = []
     @Published private(set) var serverError: String?
+
+    // Motion test and move records
+    @Published private(set) var motionTestRunning = false
+    @Published private(set) var motionTestProgress: Double = 0
+    @Published private(set) var motionTestStatus = ""
+    @Published private(set) var motionReport: String? = UserDefaults.standard.string(forKey: "motionReport")
+    @Published private(set) var lastMoveSummary: String?
+    private var motionTestTask: Task<Void, Never>?
 
     // AI tracking
     @Published private(set) var trackingEnabled = false
@@ -97,6 +106,9 @@ final class AppModel: ObservableObject {
         }
         engine.onSpeedMapLearned = { m in
             if let data = try? JSONEncoder().encode(m) { UserDefaults.standard.set(data, forKey: "speedMap") }
+        }
+        engine.onTrace = { [weak self] trace in
+            Task { @MainActor in self?.record(trace) }
         }
         self.engine = engine
         Task {
@@ -243,6 +255,101 @@ final class AppModel: ObservableObject {
         engine?.calibration = MotionCalibration()
         engine?.speedMap = SpeedMap()
         addLog("Forgot the learned camera speeds. The next few moves will re-learn them.")
+    }
+
+    // MARK: Motion test and move records
+
+    /// ~/Library/Logs/PTZ Flow
+    static var logsFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PTZ Flow", isDirectory: true)
+    }
+
+    private static func stamp(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return f.string(from: date)
+    }
+
+    /// Saves a move's record as a CSV (the last 30 are kept) and shows its verdict.
+    private func record(_ trace: MoveTrace) {
+        let analysis = trace.analysis()
+        lastMoveSummary = "Last move: " + analysis.summary
+        addLog(lastMoveSummary ?? "")
+        let folder = Self.logsFolder.appendingPathComponent("Moves", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("Move \(Self.stamp(trace.startedAt)).csv")
+        let header = "# \(analysis.summary)\n# from pan \(trace.from.pan) tilt \(trace.from.tilt) zoom \(trace.from.zoom) to pan \(trace.to.pan) tilt \(trace.to.tilt) zoom \(trace.to.zoom), \(trace.duration) s, \(trace.easing.label)\n"
+        try? (header + trace.csv).write(to: file, atomically: true, encoding: .utf8)
+        if let old = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter({ $0.pathExtension == "csv" }).sorted(by: { $0.lastPathComponent > $1.lastPathComponent }), old.count > 30 {
+            for url in old.dropFirst(30) { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    /// Runs the motion test: about a minute and a half of the camera moving around where it is now, then back.
+    func runMotionTest() {
+        guard let camera, let engine else {
+            addLog("Can't run the motion test: camera not connected")
+            return
+        }
+        guard !motionTestRunning else { return }
+        moveTask?.cancel()
+        motionTestRunning = true
+        motionTestProgress = 0
+        motionTestStatus = "Starting"
+        addLog("Motion test started. The camera will move for about a minute and a half.")
+        let host = cameraHost
+        motionTestTask = Task { [weak self] in
+            let probe = MotionProbe(camera: camera)
+            let report = await probe.run(host: host) { p, text in
+                Task { @MainActor in
+                    self?.motionTestProgress = p
+                    self?.motionTestStatus = text
+                }
+            }
+            await MainActor.run { self?.finishMotionTest(report, engine: engine) }
+        }
+    }
+
+    func stopMotionTest() {
+        motionTestTask?.cancel()
+        camera?.stopAll()
+    }
+
+    private func finishMotionTest(_ report: MotionProbeReport?, engine: MoveEngine) {
+        motionTestRunning = false
+        motionTestTask = nil
+        guard let report else {
+            motionTestStatus = "Stopped"
+            addLog("Motion test stopped before it finished; nothing was changed.")
+            return
+        }
+        // Use what was measured: the real speed of every step, and the camera's real lag.
+        var map = engine.speedMap
+        report.apply(to: &map)
+        engine.speedMap = map
+        if let data = try? JSONEncoder().encode(map) { UserDefaults.standard.set(data, forKey: "speedMap") }
+        let ramps = report.levels.filter { $0.axis == .pan && $0.speed > 0 }.map(\.rampTime).sorted()
+        if !ramps.isEmpty {
+            var c = engine.calibration
+            c.latency = min(max(ramps[ramps.count / 2] / 2, 0.03), 0.4)
+            engine.calibration = c
+            if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: "motionCalibration") }
+        }
+        let text = report.text
+        motionReport = text
+        UserDefaults.standard.set(text, forKey: "motionReport")
+        try? FileManager.default.createDirectory(at: Self.logsFolder, withIntermediateDirectories: true)
+        let file = Self.logsFolder.appendingPathComponent("Motion test \(Self.stamp(report.date)).txt")
+        try? text.write(to: file, atomically: true, encoding: .utf8)
+        motionTestStatus = "Done. Saved to Logs/PTZ Flow"
+        addLog("Motion test finished. PTZ Flow now uses the measured speeds. Report: \(file.path)")
+    }
+
+    /// Opens the folder with the motion test reports and move records.
+    func showLogsFolder() {
+        try? FileManager.default.createDirectory(at: Self.logsFolder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Self.logsFolder)
     }
 
     /// How many speed readings the app has learned from so far.
