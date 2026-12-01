@@ -43,6 +43,12 @@ public struct SpeedMap: Codable, Equatable, Sendable {
         set(a, v)
     }
 
+    /// Multiplies every speed on an axis (the whole table was off by the same factor).
+    public mutating func scale(_ a: Axis, by factor: Double) {
+        guard factor.isFinite, factor > 0 else { return }
+        set(a, values(a).map { $0 * factor })
+    }
+
     private mutating func set(_ a: Axis, _ v: [Double]) {
         switch a {
         case .pan: pan = v

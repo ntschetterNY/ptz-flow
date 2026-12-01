@@ -143,6 +143,7 @@ public struct MoveTrace: Codable, Sendable {
     public func learn(into map: inout SpeedMap, settle: Double = 0.15, weight: Double = 0.3) {
         guard samples.count >= 2, !commands.isEmpty else { return }
         for a in SpeedMap.Axis.allCases {
+            var seen: [(step: Int, ratio: Double)] = []
             // Pairs of readings 0.4 s apart that start after the command in force has had time to take effect.
             var i = 0
             while i < samples.count {
@@ -173,8 +174,18 @@ public struct MoveTrace: Codable, Sendable {
                 guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
                 let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                 guard abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (mean > 0) else { continue }
-                let step = Int(abs(mean).rounded())
-                map.learn(a, step: step, measured: map.speed(a, step: Double(step)) * moved / predicted, weight: weight)
+                seen.append((Int(abs(mean).rounded()), moved / predicted))
+            }
+            guard !seen.isEmpty else { continue }
+            // Most of a wrong map is the whole scale being off (it was a guess), so first shift the whole axis
+            // halfway toward the typical ratio, then refine the steps this move actually used.
+            let ratios = seen.map(\.ratio).sorted()
+            let typical = min(max(ratios[ratios.count / 2], 0.25), 4)
+            if abs(typical - 1) > 0.05 { map.scale(a, by: 1 + 0.5 * (typical - 1)) }
+            for o in seen {
+                // The ratio was against the map before the shift; express it against the map as it is now.
+                let before = 1 + (abs(typical - 1) > 0.05 ? 0.5 * (typical - 1) : 0)
+                map.learn(a, step: o.step, measured: map.speed(a, step: Double(o.step)) * o.ratio / before, weight: weight)
             }
         }
     }
