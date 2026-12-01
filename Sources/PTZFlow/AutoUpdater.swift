@@ -1,4 +1,5 @@
 import Foundation
+import PTZFlowCore
 
 /// Keeps a from-source install current. The build script records which folder the app was built from and
 /// which commit, so when PTZ Flow opens it can ask GitHub whether `main` has moved on and, if so, run
@@ -21,8 +22,34 @@ final class AutoUpdater: ObservableObject {
     }
 
     /// Where the app was built from, and the commit, both written into Info.plist by scripts/build-app.sh.
-    let sourceDir: String? = Bundle.main.infoDictionary?["PTZFlowSourceDir"] as? String
+    /// A copy built before that was recorded falls back to ~/ptz-flow, where the source normally lives.
+    let sourceDir: String? = {
+        if let dir = Bundle.main.infoDictionary?["PTZFlowSourceDir"] as? String, !dir.isEmpty { return dir }
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("ptz-flow").path
+        return FileManager.default.fileExists(atPath: home + "/scripts/update-from-source.sh") ? home : nil
+    }()
     let builtCommit: String? = Bundle.main.infoDictionary?["PTZFlowSourceCommit"] as? String
+
+    /// The version this copy is, and the one that ran last time (to say "Updated to …" once after an update).
+    let version = AppVersion.running
+    let previousVersion: String? = {
+        let last = UserDefaults.standard.string(forKey: "lastRunVersion")
+        UserDefaults.standard.set(AppVersion.running, forKey: "lastRunVersion")
+        return last
+    }()
+    var justUpdated: Bool { previousVersion != nil && previousVersion != version }
+
+    /// Short commit this copy was built from, for display.
+    var buildLabel: String {
+        guard let c = builtCommit, c.count >= 7 else { return "v\(version)" }
+        return "v\(version) (\(c.prefix(7)))"
+    }
+
+    /// The last line of the last update's log, so a failed background update isn't silent.
+    var lastUpdateLine: String? {
+        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return nil }
+        return text.split(separator: "\n").last.map(String.init)
+    }
 
     var logURL: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -33,7 +60,7 @@ final class AutoUpdater: ObservableObject {
     func check(install: Bool, log: @escaping (String) -> Void) {
         guard let dir = sourceDir, !dir.isEmpty,
               FileManager.default.fileExists(atPath: dir + "/scripts/update-from-source.sh") else {
-            state = .unavailable("This copy wasn't built from a source folder, so it can't update itself.")
+            state = .unavailable("This copy can't find its source folder (~/ptz-flow), so it can't update itself. Run scripts/update-from-source.sh in Terminal once.")
             return
         }
         guard state != .checking, !isUpdating else { return }
