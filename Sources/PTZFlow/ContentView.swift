@@ -25,6 +25,9 @@ struct ContentView: View {
                 PowerButtons()
             }
             ToolbarItem(placement: .primaryAction) {
+                VersionBadge()
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: $model.isRecording) {
                     Label(model.isRecording ? "Recording" : "Record", systemImage: "record.circle")
                 }
@@ -64,6 +67,7 @@ struct UpdateBanner: View {
 /// Shows an update in progress (or why it couldn't run).
 struct AutoUpdateBanner: View {
     @EnvironmentObject var updater: AutoUpdater
+    @State private var dismissed = false
 
     var body: some View {
         switch updater.state {
@@ -71,8 +75,13 @@ struct AutoUpdateBanner: View {
             bar(icon: "arrow.triangle.2.circlepath", color: .blue, text: text)
         case let .failed(text):
             bar(icon: "exclamationmark.triangle.fill", color: .orange, text: text + " You can still run scripts/update-from-source.sh.")
+        case let .unavailable(text):
+            bar(icon: "exclamationmark.triangle.fill", color: .orange, text: text)
         default:
-            EmptyView()
+            if updater.justUpdated && !dismissed {
+                bar(icon: "checkmark.circle.fill", color: .green,
+                    text: "Updated to version \(updater.version) (was \(updater.previousVersion ?? "?")).")
+            }
         }
     }
 
@@ -81,6 +90,9 @@ struct AutoUpdateBanner: View {
             Image(systemName: icon).foregroundStyle(color)
             Text(text).font(.callout)
             Spacer()
+            Button { dismissed = true } label: { Image(systemName: "xmark") }
+                .buttonStyle(.borderless)
+                .opacity(updater.justUpdated && updater.state != .checking ? 1 : 0)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -708,6 +720,52 @@ struct TrackingPanel: View {
     }
 }
 
+/// The version in the toolbar, with the update state next to it. Click to check for an update now.
+struct VersionBadge: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var updater: AutoUpdater
+
+    var body: some View {
+        Button {
+            updater.check(install: true) { text in model.addLog(text) }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon).foregroundStyle(color)
+                Text("v\(updater.version)").font(.caption.monospacedDigit())
+            }
+        }
+        .help(help)
+        .disabled(updater.isUpdating || updater.state == .checking)
+    }
+
+    private var icon: String {
+        switch updater.state {
+        case .upToDate: return "checkmark.circle"
+        case .checking, .updating: return "arrow.triangle.2.circlepath"
+        case .failed, .unavailable: return "exclamationmark.triangle"
+        case .idle: return "arrow.down.circle"
+        }
+    }
+
+    private var color: Color {
+        switch updater.state {
+        case .upToDate: return .green
+        case .failed, .unavailable: return .orange
+        default: return .secondary
+        }
+    }
+
+    private var help: String {
+        switch updater.state {
+        case .upToDate: return "PTZ Flow \(updater.buildLabel) is up to date. Click to check again."
+        case .checking: return "Checking GitHub for a newer version…"
+        case .updating: return "Updating: PTZ Flow will close and reopen by itself."
+        case .failed(let t), .unavailable(let t): return t
+        case .idle: return "PTZ Flow \(updater.buildLabel). Click to check for an update."
+        }
+    }
+}
+
 struct UpdateSettings: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var updater: AutoUpdater
@@ -730,9 +788,9 @@ struct UpdateSettings: View {
 
     private var status: String {
         switch updater.state {
-        case .idle: return "Version \(AppVersion.running)"
+        case .idle: return "Version \(updater.buildLabel)" + (updater.lastUpdateLine.map { ". Last update: \($0)" } ?? "")
         case .checking: return "Checking GitHub…"
-        case .upToDate: return "Up to date (\(AppVersion.running))"
+        case .upToDate: return "Up to date: \(updater.buildLabel)"
         case .updating: return "Updating…"
         case .failed(let text), .unavailable(let text): return text
         }

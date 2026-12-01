@@ -1,4 +1,5 @@
 import AppKit
+import PTZFlowCore
 import SwiftUI
 
 @main
@@ -11,7 +12,7 @@ struct PTZFlowApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("PTZ Flow") {
+        WindowGroup("PTZ Flow \(AppVersion.running)") {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(model.autoUpdater)
