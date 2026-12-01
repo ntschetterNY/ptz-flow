@@ -46,6 +46,8 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
     /// How often a glide may change its speed command (seconds). The camera needs time to reach each new
     /// speed; changing it faster than that stacks changes on top of each other.
     public var holdTime: Double = 0.1
+    /// Slowest pan/tilt step a glide uses while moving (the camera's own speed is uneven below this).
+    public var minPanTiltStep: Int = 4
 
     public init() {}
 
@@ -74,6 +76,7 @@ public struct MotionCalibration: Codable, Equatable, Sendable {
         syncAxes = v(.syncAxes, d.syncAxes)
         tickRate = v(.tickRate, d.tickRate)
         holdTime = v(.holdTime, d.holdTime)
+        minPanTiltStep = v(.minPanTiltStep, d.minPanTiltStep)
     }
 
     /// An older saved calibration brought up to the current limits, keeping only the learned speed conversions.
@@ -316,6 +319,9 @@ public struct AxisShaper: Sendable {
 /// flicker between neighbouring steps, and no speeding up straight after slowing down (or the reverse).
 public struct SteadyStepper: Sendable {
     public let limit: Int
+    /// Slowest step used while moving. The BirdDog's own speed is uneven at pan/tilt steps 1-3 (measured), so a
+    /// move starts and stops on step 4 and lets the camera's own half-second ramp make that soft.
+    public var minMoving = 1
     /// A change in the opposite sense to the last one (faster after slower, or slower after faster) waits at
     /// least this long, so the speed can't wobble up and down.
     public var reverseGap: Double = 0.35
@@ -323,14 +329,22 @@ public struct SteadyStepper: Sendable {
     private var lastSense = 0
     private var lastChange = -Double.infinity
 
-    public init(limit: Int) { self.limit = limit }
+    public init(limit: Int, minMoving: Int = 1) {
+        self.limit = limit
+        self.minMoving = max(minMoving, 1)
+    }
 
     /// `wanted` is the fractional step the plan asks for; `now` is seconds since the move started.
     public mutating func next(_ wanted: Double, now: Double) -> Int {
         guard wanted.isFinite else { return step }
         var target = min(max(Int(wanted.rounded()), -limit), limit)
         // Slower than about a third of a step: stop. Between that and one step: one step (never pulse 0/1).
-        if abs(wanted) < 0.35 { target = 0 } else if target == 0 { target = wanted > 0 ? 1 : -1 }
+        let floor = Double(minMoving)
+        if abs(wanted) < max(0.35, floor / 2) {
+            target = 0
+        } else if abs(target) < minMoving {
+            target = wanted > 0 ? minMoving : -minMoving
+        }
         // Stay on the current step until the plan has really moved on (0.6 of a step, or 2% at high steps).
         if target != 0, step != 0, (target > 0) == (step > 0), abs(wanted - Double(step)) < max(0.6, abs(wanted) * 0.02) {
             return step
@@ -549,7 +563,8 @@ public final class MoveEngine: @unchecked Sendable {
         let axes = SpeedMap.Axis.allCases
         let journey = axes.map { trace.journey($0) }
         let minJourney: [Double] = [24, 24, 200]
-        var steppers = [SteadyStepper(limit: 255), SteadyStepper(limit: 255), SteadyStepper(limit: 15)]
+        var steppers = [SteadyStepper(limit: 255, minMoving: c.minPanTiltStep), SteadyStepper(limit: 255, minMoving: c.minPanTiltStep),
+                        SteadyStepper(limit: 15)]
         var scale = [1.0, 1.0, 1.0]
         var scaleTarget = [1.0, 1.0, 1.0]
         var lastCheck = -1.0

@@ -50,7 +50,9 @@ public struct MotionProbeReport: Codable, Sendable {
     static func interpolate(_ ls: [ProbeLevel], at s: Double) -> Double {
         guard let first = ls.first, let last = ls.last else { return 0 }
         if s <= Double(first.step) { return first.speed * s / Double(first.step) }
-        if s >= Double(last.step) { return last.speed }
+        // Above the fastest step tried, assume speed keeps growing with the step (a PTZ head's steps are close
+        // to linear at the top). Holding it flat would make the map ask for the top step for any faster speed.
+        if s >= Double(last.step) { return last.speed * s / Double(last.step) }
         for (x, y) in zip(ls, ls.dropFirst()) where Double(x.step) <= s && s <= Double(y.step) {
             let f = (s - Double(x.step)) / Double(y.step - x.step)
             return x.speed + f * (y.speed - x.speed)
@@ -77,13 +79,15 @@ public struct MotionProbeReport: Codable, Sendable {
                 out.append("\(name): steps \(text) all move at the same speed, so the camera has fewer real speeds than the steps we send (\(groups.count) different speeds out of \(ls.count) steps tried).")
             }
             // The biggest jump between neighbouring real speeds, in the range a move actually uses.
+            // A jump only counts if the speed grows much faster than the step number did (steps that weren't
+            // tried in between would otherwise look like a jump).
             var worst: (Int, Int, Double)?
             for (x, y) in zip(groups, groups.dropFirst()) {
-                let r = y[0].speed / max(x[0].speed, 1e-6)
+                let r = y[0].speed / max(x[0].speed, 1e-6) / (Double(y[0].step) / Double(x.last!.step))
                 if worst == nil || r > worst!.2 { worst = (x.last!.step, y[0].step, r) }
             }
             if let w = worst, w.2 > 1.25 {
-                out.append(String(format: "%@: going from step %d to step %d jumps the speed by %.0f%%. A speed change that big is visible as a jerk.", name, w.0, w.1, (w.2 - 1) * 100))
+                out.append(String(format: "%@: going from step %d to step %d jumps the speed by %.0f%% more than the step did. A jump like that is visible as a jerk.", name, w.0, w.1, (w.2 - 1) * 100))
             }
             let wobbly = ls.filter { $0.wobble > 10 }
             if !wobbly.isEmpty {
@@ -95,6 +99,9 @@ public struct MotionProbeReport: Codable, Sendable {
         }
         if let r = panSpeedZoomedIn, abs(r - 1) > 0.1 {
             out.append(String(format: "Pan moves %.0f%% %@ when zoomed in than zoomed out at the same step. That's the camera's \"speed by zoom\" setting: it changes pan speed as the zoom changes, which fights a move that pans and zooms together. Turn it off in the BirdDog web page (PTZ settings) if you can.", abs(r - 1) * 100, r < 1 ? "slower" : "faster"))
+        }
+        if readInterval > 0.1 {
+            out.append(String(format: "Position readings are slow (one every %.0f ms). That usually means a VPN or a busy network. The speeds above are still right, but run the test again on the church network for the best numbers.", readInterval * 1000))
         }
         out.append(String(format: "Position readings arrive every %.0f ms (round trip %.0f ms). Still-camera reading noise: %d unit%@.",
                           readInterval * 1000, roundTrip * 1000, stillNoise, stillNoise == 1 ? "" : "s"))
@@ -131,6 +138,8 @@ public final class MotionProbe: @unchecked Sendable {
     public var teleZoom = 11000
 
     private let samples = Locked<[(t: Date, pose: Pose)]>([])
+    /// Time between readings, measured at the start of the test.
+    private var readInterval = 0.05
     private let rtts = Locked<[Double]>([])
 
     public init(camera: PTZCamera) { self.camera = camera }
@@ -168,6 +177,7 @@ public final class MotionProbe: @unchecked Sendable {
             func spread(_ f: (Pose) -> Int) -> Int { (quiet.map { f($0.pose) }.max() ?? 0) - (quiet.map { f($0.pose) }.min() ?? 0) }
             report.stillNoise = max(spread { $0.pan }, spread { $0.tilt })
         }
+        readInterval = report.readInterval > 0 ? report.readInterval : 0.05
         let r = rtts.value
         report.roundTrip = r.isEmpty ? 0 : r.reduce(0, +) / Double(r.count)
         tick("Readings measured")
@@ -176,13 +186,13 @@ public final class MotionProbe: @unchecked Sendable {
         var dir = 1
         for s in panSteps {
             guard !Task.isCancelled else { break }
-            if let l = await measure(.pan, step: s * dir, minDistance: 60, maxDistance: 1500) { report.levels.append(l) }
+            if let l = await measure(.pan, step: s * dir, minDistance: 60, maxDistance: 2500) { report.levels.append(l) }
             dir = -dir
             tick("Pan step \(s)")
         }
         for s in tiltSteps {
             guard !Task.isCancelled else { break }
-            if let l = await measure(.tilt, step: s * dir, minDistance: 40, maxDistance: 500) { report.levels.append(l) }
+            if let l = await measure(.tilt, step: s * dir, minDistance: 40, maxDistance: 900) { report.levels.append(l) }
             dir = -dir
             tick("Tilt step \(s)")
         }
@@ -220,17 +230,22 @@ public final class MotionProbe: @unchecked Sendable {
         let sent = Date()
         drive(a, step)
         let origin = samples.value.last?.pose
+        // On a slow link (a VPN) readings can be a quarter of a second apart: hold long enough that the steady
+        // half of the hold still gets at least six of them.
+        let interval = max(readInterval, 0.02)
+        let longEnough = max(minHold, interval * 14)
+        let longest = max(maxHold, longEnough + 0.5)
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 50_000_000)
             let held = Date().timeIntervalSince(sent)
             let moved = origin.flatMap { o in samples.value.last.map { abs(MoveTrace.coord($0.pose, a) - MoveTrace.coord(o, a)) } } ?? 0
-            if held >= maxHold || moved >= maxDistance || (held >= minHold && moved >= minDistance) { break }
+            if held >= longest || (moved >= maxDistance && held >= minHold) || (held >= longEnough && moved >= minDistance) { break }
         }
         let stopped = Date()
         camera.stopAll()
         await waitUntilStill(timeout: 2)
         let all = samples.value
-        return Self.analyze(a, step: step, sent: sent, stopped: stopped, samples: all)
+        return Self.analyze(a, step: step, sent: sent, stopped: stopped, samples: all, window: max(0.25, interval * 3))
     }
 
     private func drive(_ a: SpeedMap.Axis, _ step: Int) {
@@ -260,9 +275,10 @@ public final class MotionProbe: @unchecked Sendable {
 
     /// Steady speed from the second half of the hold, ramp time from the first readings, wobble from the
     /// spread of short-window speeds, coast from what happened after the stop.
-    static func analyze(_ a: SpeedMap.Axis, step: Int, sent: Date, stopped: Date, samples all: [(t: Date, pose: Pose)]) -> ProbeLevel? {
+    static func analyze(_ a: SpeedMap.Axis, step: Int, sent: Date, stopped: Date, samples all: [(t: Date, pose: Pose)],
+                        window: Double = 0.25) -> ProbeLevel? {
         let during = all.filter { $0.t >= sent && $0.t <= stopped }
-        guard during.count >= 4 else { return nil }
+        guard during.count >= 3 else { return nil }
         let hold = stopped.timeIntervalSince(sent)
         let steady = during.filter { $0.t.timeIntervalSince(sent) >= hold * 0.45 }
         guard steady.count >= 3 else { return nil }
@@ -278,7 +294,7 @@ public final class MotionProbe: @unchecked Sendable {
         var windowSpeeds: [Double] = []
         var j = 0
         for i in steady.indices {
-            while j < steady.count && steady[j].t.timeIntervalSince(steady[i].t) < 0.25 { j += 1 }
+            while j < steady.count && steady[j].t.timeIntervalSince(steady[i].t) < window { j += 1 }
             guard j < steady.count else { break }
             windowSpeeds.append((xs[j] - xs[i]) / steady[j].t.timeIntervalSince(steady[i].t))
         }

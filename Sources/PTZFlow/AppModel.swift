@@ -99,7 +99,10 @@ final class AppModel: ObservableObject {
         let cam = BirdDogCamera(host: host)
         camera = cam
         let calibration = Self.loadCalibration()
-        let map = UserDefaults.standard.data(forKey: "speedMap").flatMap { try? JSONDecoder().decode(SpeedMap.self, from: $0) }
+        // repairingFlatTail: the first motion test (0.11.0) left the untested fast steps flat, which would make a
+        // fast move ask for the very top step.
+        let map = UserDefaults.standard.data(forKey: "speedMap").flatMap { try? JSONDecoder().decode(SpeedMap.self, from: $0) }?
+            .repairingFlatTail()
         let engine = MoveEngine(camera: cam, calibration: calibration, speedMap: map)
         engine.onCalibrationLearned = { c in
             if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: "motionCalibration") }
