@@ -636,21 +636,24 @@ public final class MoveEngine: @unchecked Sendable {
                     let wanted = min(max(r, 0.6), 1.6) / m
                     if abs(wanted - scaleTarget[i]) > 0.03 { scaleTarget[i] = wanted }
                 }
-                // Zoom: once it has had time to get up to speed, measure its real speed from the readings and
-                // re-pick the step only if it's clearly off (more than 20%) for finishing on time.
-                let since = max(zoomPickedAt + lag * 3 + 0.1, t0 - 0.9)
+            }
+            // Zoom: once it has had time to get up to speed (the camera's ramp is about twice its latency), measure
+            // its real speed from the readings, and re-pick the step only if it's clearly off (more than 15%) for
+            // finishing on time. At most every half second, so it never flickers between steps.
+            if zoomStep != 0, !zoomFinished, t0 - zoomPickedAt >= 0.5 || zoomPickedAt == zoomStart, let r = readings.value.last {
+                let since = max(zoomPickedAt + lag + 2 * c.latency, t0 - 0.9)
                 let recent = readings.value.filter { $0.t >= since }
-                if zoomStep != 0, !zoomFinished, let first = recent.first, let last = recent.last, last.t - first.t >= 0.3 {
+                if let first = recent.first, let last = recent.last, last.t - first.t >= 0.2 {
                     let real = Double(last.pose.zoom - first.pose.zoom) / (last.t - first.t)
                     let mapped = map.speed(.zoom, step: Double(zoomStep))
                     if (real > 0) == (mapped > 0), abs(real) > 1 {
                         zoomRatio = min(max(real / mapped, 0.5), 2)
-                        let done = Double(r.pose.zoom - from.zoom)
-                        let left = zoomJourney - done - zoomRatio * commanded(.zoom, from: tau, to: t0)
+                        let tau = r.t - lag
+                        let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
                         let timeLeft = zoomEnd - t0
-                        if timeLeft > 0.5, (left > 0) == (zoomJourney > 0) {
+                        if timeLeft > 0.4, (left > 0) == (zoomJourney > 0) {
                             let needed = left / timeLeft
-                            if abs(needed / real - 1) > 0.2 {
+                            if abs(needed / real - 1) > 0.15 {
                                 let s = Int(map.step(.zoom, for: needed / zoomRatio).rounded())
                                 let picked = min(max(abs(s), 1), 15) * (zoomJourney > 0 ? 1 : -1)
                                 if picked != zoomStep { zoomStep = picked; zoomPickedAt = t0 }
