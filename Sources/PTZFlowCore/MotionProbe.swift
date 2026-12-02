@@ -27,6 +27,9 @@ public struct MotionProbeReport: Codable, Sendable {
     public var levels: [ProbeLevel] = []
     /// Pan speed at the same step, zoomed in, as a share of the speed zoomed out (1 = no "speed by zoom").
     public var panSpeedZoomedIn: Double?
+    /// Zoom positions of the two "speed by zoom" measurements.
+    public var zoomedOutAt: Int?
+    public var zoomedInAt: Int?
 
     public init() {}
 
@@ -45,6 +48,21 @@ public struct MotionProbeReport: Codable, Sendable {
             map.setValues(a, ys)
             map.samples[a.rawValue] = max(map.samples[a.rawValue], measured.count)
         }
+        if let f = panSpeedZoomedIn, f > 0 {
+            map.zoomSlowdown = SpeedMap.ZoomSlowdown(zoomedOut: zoomedOutAt ?? 1500, zoomedIn: zoomedInAt ?? 11000,
+                                                      factor: abs(f - 1) > 0.1 ? f : 1)
+        }
+    }
+
+    /// Reads the "speed by zoom" result back out of a report's text (reports before 0.11.3 were saved as text only),
+    /// so a speed map can allow for it without running the test again.
+    public static func zoomSlowdown(fromText text: String) -> SpeedMap.ZoomSlowdown? {
+        guard let r = text.range(of: #"Pan moves [0-9]+% (slower|faster) when zoomed in"#, options: .regularExpression) else { return nil }
+        let words = text[r].split(separator: " ")
+        guard words.count >= 4, let pct = Double(words[2].dropLast()) else { return nil }
+        let f = words[3] == "slower" ? 1 - pct / 100 : 1 + pct / 100
+        guard f > 0.05 else { return nil }
+        return SpeedMap.ZoomSlowdown(zoomedOut: 1500, zoomedIn: 11000, factor: f)
     }
 
     static func interpolate(_ ls: [ProbeLevel], at s: Double) -> Double {
@@ -78,16 +96,21 @@ public struct MotionProbeReport: Codable, Sendable {
                 let text = flat.prefix(4).map { "\($0.first!.step)–\($0.last!.step)" }.joined(separator: ", ")
                 out.append("\(name): steps \(text) all move at the same speed, so the camera has fewer real speeds than the steps we send (\(groups.count) different speeds out of \(ls.count) steps tried).")
             }
-            // The biggest jump between neighbouring real speeds, in the range a move actually uses.
-            // A jump only counts if the speed grows much faster than the step number did (steps that weren't
-            // tried in between would otherwise look like a jump).
+            // How much ONE step changes the speed. A speed curve that bends upward is fine as long as each single
+            // step is a small change; what shows on camera is a big change from one step to the next.
+            // (Pan/tilt below step 8 are left out: there every step is naturally a big share of a tiny speed.)
             var worst: (Int, Int, Double)?
-            for (x, y) in zip(groups, groups.dropFirst()) {
-                let r = y[0].speed / max(x[0].speed, 1e-6) / (Double(y[0].step) / Double(x.last!.step))
-                if worst == nil || r > worst!.2 { worst = (x.last!.step, y[0].step, r) }
+            for (x, y) in zip(ls, ls.dropFirst()) where x.step >= (a == .zoom ? 1 : 8) && y.step > x.step {
+                let perStep = pow(y.speed / max(x.speed, 1e-6), 1 / Double(y.step - x.step)) - 1
+                if worst == nil || perStep > worst!.2 { worst = (x.step, y.step, perStep) }
             }
-            if let w = worst, w.2 > 1.25 {
-                out.append(String(format: "%@: going from step %d to step %d jumps the speed by %.0f%% more than the step did. A jump like that is visible as a jerk.", name, w.0, w.1, (w.2 - 1) * 100))
+            if let w = worst, w.2 > 0.15 {
+                let rangeText = w.1 - w.0 == 1 ? "from step \(w.0) to \(w.1)" : "between steps \(w.0) and \(w.1)"
+                if a == .zoom {
+                    out.append(String(format: "Zoom: one step changes the zoom speed by up to %.0f%% (%@). That's too coarse to ease through without a visible surge, so PTZ Flow runs each zoom at one steady step and lets the camera's own ramp soften the start and stop.", w.2 * 100, rangeText))
+                } else {
+                    out.append(String(format: "%@: one step changes the speed by up to %.0f%% (%@). Moves that change step there may show a small surge.", name, w.2 * 100, rangeText))
+                }
             }
             let wobbly = ls.filter { $0.wobble > 10 }
             if !wobbly.isEmpty {
@@ -98,7 +121,7 @@ public struct MotionProbeReport: Codable, Sendable {
             out.append(String(format: "%@: the camera takes about %.2f s to reach a new speed (including the network).", name, median))
         }
         if let r = panSpeedZoomedIn, abs(r - 1) > 0.1 {
-            out.append(String(format: "Pan moves %.0f%% %@ when zoomed in than zoomed out at the same step. That's the camera's \"speed by zoom\" setting: it changes pan speed as the zoom changes, which fights a move that pans and zooms together. Turn it off in the BirdDog web page (PTZ settings) if you can.", abs(r - 1) * 100, r < 1 ? "slower" : "faster"))
+            out.append(String(format: "Pan moves %.0f%% %@ when zoomed in than zoomed out at the same step. That's the camera's \"speed by zoom\" setting: it changes pan speed as the zoom changes, which fights a move that pans and zooms together. PTZ Flow now allows for it, but turning it off in the BirdDog web page (PTZ settings) is still better.", abs(r - 1) * 100, r < 1 ? "slower" : "faster"))
         }
         if readInterval > 0.1 {
             out.append(String(format: "Position readings are slow (one every %.0f ms). That usually means a VPN or a busy network. The speeds above are still right, but run the test again on the church network for the best numbers.", readInterval * 1000))
@@ -203,6 +226,8 @@ public final class MotionProbe: @unchecked Sendable {
             tick("Zooming in")
             if let tele = await measure(.pan, step: 32, minDistance: 60, maxDistance: 800), let reference, reference > 0 {
                 report.panSpeedZoomedIn = tele.speed / reference
+                report.zoomedOutAt = wideZoom
+                report.zoomedInAt = teleZoom
             }
             tick("Pan zoomed in")
         }

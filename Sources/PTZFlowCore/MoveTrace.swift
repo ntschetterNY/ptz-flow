@@ -164,17 +164,39 @@ public struct MoveTrace: Codable, Sendable {
                 let steps = segments.map(\.step)
                 guard let lo = steps.min(), let hi = steps.max(), lo * hi > 0 else { continue }
                 var weighted = 0.0, predicted = 0.0
+                // Pan and tilt run slower zoomed in (the camera's speed by zoom); the map's table is zoomed out.
+                let zoomMid = Double(s0.pose.zoom + s1.pose.zoom) / 2
                 for (n, seg) in segments.enumerated() {
                     let end = n + 1 < segments.count ? segments[n + 1].t : t1
                     let d = end - seg.t
                     weighted += Double(seg.step) * d
-                    predicted += map.speed(a, step: Double(seg.step)) * d
+                    predicted += map.speed(a, step: Double(seg.step), zoom: zoomMid) * d
                 }
                 let mean = weighted / (t1 - t0)
                 guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
                 let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                 guard abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (mean > 0) else { continue }
                 seen.append((Int(abs(mean).rounded()), moved / predicted))
+            }
+            // A short steady run (a zoom now runs at one step for under a second) can fall across the fixed windows
+            // above. Then measure each steady run as a whole.
+            if seen.isEmpty {
+                var n = 0
+                while n < commands.count {
+                    let step = Self.step(commands[n], a)
+                    var m = n + 1
+                    while m < commands.count && Self.step(commands[m], a) == step { m += 1 }
+                    defer { n = m }
+                    guard step != 0, m < commands.count else { continue }
+                    let from = commands[n].t + lag + settle, until = commands[m].t + lag
+                    let inside = samples.filter { $0.t >= from && $0.t <= until }
+                    guard let s0 = inside.first, let s1 = inside.last, s1.t - s0.t >= 0.25 else { continue }
+                    let zoomMid = Double(s0.pose.zoom + s1.pose.zoom) / 2
+                    let predicted = map.speed(a, step: Double(step), zoom: zoomMid) * (s1.t - s0.t)
+                    let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
+                    guard predicted != 0, abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (step > 0) else { continue }
+                    seen.append((abs(step), moved / predicted))
+                }
             }
             guard !seen.isEmpty else { continue }
             // Most of a wrong map is the whole scale being off (it was a guess), so first shift the whole axis
