@@ -748,3 +748,36 @@ final class SteadyMotionTests: XCTestCase {
         XCTAssertEqual(map.speed(.pan, step: 32), 32 * 4 * 1.5, accuracy: 32 * 4 * 1.5 * 0.12)
     }
 }
+
+final class MotionTestFollowUpTests: XCTestCase {
+    /// The first motion test measured pan only up to step 32 and left every faster step at that speed.
+    func testFlatTailIsRebuiltInProportion() {
+        var map = SpeedMap()
+        let xs = SpeedMap.anchors(.pan)
+        var ys = xs.map { Double($0) * 7.4 }
+        let k = xs.firstIndex(of: 32)!
+        for i in (k + 1)..<ys.count { ys[i] = ys[i - 1] * 1.01 }
+        map.setValues(.pan, ys)
+        let fixed = map.repairingFlatTail()
+        XCTAssertEqual(fixed.speed(.pan, step: 128), 128 * 7.4, accuracy: 5)
+        XCTAssertEqual(fixed.step(.pan, for: 500), 500 / 7.4, accuracy: 2)
+        // A healthy table is left alone.
+        XCTAssertEqual(SpeedMap().repairingFlatTail(), SpeedMap())
+    }
+
+    /// Below step 4 the camera's own speed is uneven, so a glide never crawls there.
+    func testStepperSkipsTheUnevenSlowestSteps() {
+        var st = SteadyStepper(limit: 255, minMoving: 4)
+        XCTAssertEqual(st.next(1.5, now: 0), 0)
+        XCTAssertEqual(st.next(2.5, now: 0.1), 4)
+        XCTAssertEqual(st.next(9, now: 0.2), 9)
+    }
+
+    func testApplyExtrapolatesAboveTheFastestStepTried() {
+        var report = MotionProbeReport()
+        report.levels = [4, 8, 32].map { ProbeLevel(axis: .pan, step: $0, speed: Double($0) * 7.4, rampTime: 0.5, wobble: 0, coast: 0) }
+        var map = SpeedMap()
+        report.apply(to: &map)
+        XCTAssertEqual(map.speed(.pan, step: 255), 255 * 7.4, accuracy: 5)
+    }
+}

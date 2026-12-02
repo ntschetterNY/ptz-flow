@@ -43,6 +43,22 @@ public struct SpeedMap: Codable, Equatable, Sendable {
         set(a, v)
     }
 
+    /// A table whose top steps all have (almost) the same speed, which an older motion test saved when it
+    /// hadn't measured the fast steps. Rebuilds that tail in proportion to the step from the last real rise.
+    public func repairingFlatTail() -> SpeedMap {
+        var out = self
+        for a in [Axis.pan, .tilt] {
+            let xs = Self.anchors(a).map(Double.init)
+            var ys = values(a)
+            guard let k = (1..<ys.count).last(where: { ys[$0] > ys[$0 - 1] * 1.02 }), k < ys.count - 1 else { continue }
+            // Only repair a real plateau: the top step barely faster than the last real rise.
+            guard ys[ys.count - 1] < ys[k] * 1.5 else { continue }
+            for i in (k + 1)..<ys.count { ys[i] = ys[k] * xs[i] / xs[k] }
+            out.set(a, ys)
+        }
+        return out
+    }
+
     /// Multiplies every speed on an axis (the whole table was off by the same factor).
     public mutating func scale(_ a: Axis, by factor: Double) {
         guard factor.isFinite, factor > 0 else { return }
