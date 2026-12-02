@@ -101,8 +101,14 @@ final class AppModel: ObservableObject {
         let calibration = Self.loadCalibration()
         // repairingFlatTail: the first motion test (0.11.0) left the untested fast steps flat, which would make a
         // fast move ask for the very top step.
-        let map = UserDefaults.standard.data(forKey: "speedMap").flatMap { try? JSONDecoder().decode(SpeedMap.self, from: $0) }?
+        var map = UserDefaults.standard.data(forKey: "speedMap").flatMap { try? JSONDecoder().decode(SpeedMap.self, from: $0) }?
             .repairingFlatTail()
+        // Motion tests before 0.11.3 measured the camera's speed by zoom but only wrote it into the report text.
+        if map != nil, map?.zoomSlowdown == nil, let text = UserDefaults.standard.string(forKey: "motionReport"),
+           let slowdown = MotionProbeReport.zoomSlowdown(fromText: text) {
+            map?.zoomSlowdown = slowdown
+            if let data = try? JSONEncoder().encode(map) { UserDefaults.standard.set(data, forKey: "speedMap") }
+        }
         let engine = MoveEngine(camera: cam, calibration: calibration, speedMap: map)
         engine.onCalibrationLearned = { c in
             if let data = try? JSONEncoder().encode(c) { UserDefaults.standard.set(data, forKey: "motionCalibration") }

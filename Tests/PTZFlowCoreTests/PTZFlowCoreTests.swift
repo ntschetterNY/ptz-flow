@@ -781,3 +781,58 @@ final class MotionTestFollowUpTests: XCTestCase {
         XCTAssertEqual(map.speed(.pan, step: 255), 255 * 7.4, accuracy: 5)
     }
 }
+
+final class SecondMotionTestTests: XCTestCase {
+    /// Nathan's camera: pan at step 32 runs 53% slower at zoom 11000 than at 1500.
+    func testSpeedByZoomIsAllowedFor() {
+        var map = SpeedMap()
+        XCTAssertEqual(map.panTiltFactor(atZoom: 11000), 1)
+        map.zoomSlowdown = SpeedMap.ZoomSlowdown(zoomedOut: 1500, zoomedIn: 11000, factor: 0.47)
+        XCTAssertEqual(map.panTiltFactor(atZoom: 1500), 1, accuracy: 0.001)
+        XCTAssertEqual(map.panTiltFactor(atZoom: 11000), 0.47, accuracy: 0.001)
+        XCTAssertEqual(map.speed(.pan, step: 32, zoom: 11000), map.speed(.pan, step: 32) * 0.47, accuracy: 0.01)
+        // Zoomed in, the same speed needs a higher step; zoom itself is unaffected.
+        XCTAssertGreaterThan(map.step(.pan, for: 100, zoom: 11000), map.step(.pan, for: 100, zoom: 1500) * 1.8)
+        XCTAssertEqual(map.step(.zoom, for: 1000, zoom: 11000), map.step(.zoom, for: 1000), accuracy: 0.001)
+        // Old saved maps (no zoomSlowdown) still load.
+        let old = try? JSONDecoder().decode(SpeedMap.self, from: JSONEncoder().encode(SpeedMap()))
+        XCTAssertNotNil(old)
+    }
+
+    func testSpeedByZoomIsReadBackFromAnOldReport() {
+        let text = "• Pan moves 53% slower when zoomed in than zoomed out at the same step. That's the camera's"
+        let z = MotionProbeReport.zoomSlowdown(fromText: text)
+        XCTAssertEqual(z?.factor ?? 0, 0.47, accuracy: 0.001)
+        XCTAssertNil(MotionProbeReport.zoomSlowdown(fromText: "nothing here"))
+    }
+
+    /// The pan curve bends upward above step 64 but each single step is still a small change: no warning.
+    /// Zoom's top steps are each 25–33% apart: that's flagged.
+    func testFindingsFlagSingleStepJumpsNotACurve() {
+        var report = MotionProbeReport()
+        let pan: [(Int, Double)] = [(8, 59.8), (16, 116.8), (32, 232.6), (64, 459.6), (80, 937.3), (96, 1359.8)]
+        let zoom: [(Int, Double)] = [(11, 1854.8), (12, 2352.1), (13, 2952.7), (14, 3917.8)]
+        report.levels = pan.map { ProbeLevel(axis: .pan, step: $0.0, speed: $0.1, rampTime: 0.7, wobble: 2, coast: 0) }
+            + zoom.map { ProbeLevel(axis: .zoom, step: $0.0, speed: $0.1, rampTime: 0.8, wobble: 2, coast: 0) }
+        let f = report.findings
+        XCTAssertFalse(f.contains { $0.hasPrefix("Pan: one step") }, f.joined(separator: "\n"))
+        XCTAssertTrue(f.contains { $0.hasPrefix("Zoom: one step") }, f.joined(separator: "\n"))
+    }
+
+    /// A zoom is run at one steady step (a start and a stop), not eased through the coarse zoom steps.
+    func testZoomRunsAtOneSteadyStep() async {
+        let cam = SimulatedCamera()
+        var c = MotionCalibration()
+        c.latency = 0
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let outcome = await engine.perform(Move(id: "z", name: "z", end: Pose(pan: 600, tilt: 0, zoom: 5000), duration: 3, easing: .silk))
+        XCTAssertEqual(outcome, .arrived)
+        guard let trace = engine.lastTrace else { return XCTFail("no trace") }
+        let zoomSteps = Set(trace.commands.map(\.zoom).filter { $0 != 0 })
+        XCTAssertEqual(zoomSteps.count, 1, "zoom used steps \(zoomSteps.sorted())")
+        var changes = 0
+        for (x, y) in zip(trace.commands, trace.commands.dropFirst()) where x.zoom != y.zoom { changes += 1 }
+        XCTAssertLessThanOrEqual(changes, 2)
+    }
+}
+

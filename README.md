@@ -56,6 +56,11 @@ The left side is split: four **preset tiles** on top (each shows a picture of wh
 
 Under **Motion**, press **Run motion test** once, off-air. For about a minute and a half the camera moves around where it is and then comes back. The test measures every speed step's real speed, how long the camera takes to change speed, whether it holds a steady speed, how far it coasts after stopping, and whether zoom changes pan speed. PTZ Flow then plans every glide from those numbers. The report is saved to `~/Library/Logs/PTZ Flow/`.
 
+Two things the test found on the BirdDog shape how moves run:
+
+- **Zoom runs at one steady speed per move.** The camera has only 15 zoom speeds, each 5–30% apart, so easing through them shows as surges. PTZ Flow picks the one zoom speed that fits the move, runs it through the middle of the move, and lets the camera's own ramp soften the start and stop.
+- **Speed by zoom is allowed for.** With the camera's "speed by zoom" setting on, pan and tilt run about half as fast zoomed in. PTZ Flow plans pan and tilt for the zoom they'll be at. Turning the setting off in the BirdDog web page is still the cleanest.
+
 Every glide is also recorded (each speed command and each position reading) as a CSV in `~/Library/Logs/PTZ Flow/Moves/`, and the app shows a one-line verdict for the last move: jerks, how much the speed wobbled, how far it got from the plan, and where it ended.
 
 ### Stream Deck setup (Stream Deck → PTZ Flow → Ecamm + camera)

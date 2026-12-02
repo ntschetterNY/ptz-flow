@@ -19,6 +19,25 @@ public struct SpeedMap: Codable, Equatable, Sendable {
     public var zoom: [Double]
     /// How many readings have gone into each axis (for display and for trusting it).
     public var samples: [Int] = [0, 0, 0]
+    /// The camera's "speed by zoom" setting, as the motion test measured it. nil until measured (no effect).
+    public var zoomSlowdown: ZoomSlowdown?
+
+    /// Pan and tilt at the same step move slower when zoomed in, so the picture moves at about the same pace.
+    /// The table above holds the speeds zoomed out (where the motion test measures them).
+    public struct ZoomSlowdown: Codable, Equatable, Sendable {
+        /// Zoom position where the table was measured.
+        public var zoomedOut: Int
+        /// Zoom position of the second measurement.
+        public var zoomedIn: Int
+        /// Pan speed at `zoomedIn` as a share of the speed at `zoomedOut` (0.47 = 53% slower).
+        public var factor: Double
+
+        public init(zoomedOut: Int, zoomedIn: Int, factor: Double) {
+            self.zoomedOut = zoomedOut
+            self.zoomedIn = zoomedIn
+            self.factor = factor
+        }
+    }
 
     public init(calibration c: MotionCalibration = MotionCalibration()) {
         pan = Self.panTiltAnchors.map { Double($0) * c.panUnitsPerSecondPerStep }
@@ -108,6 +127,24 @@ public struct SpeedMap: Codable, Equatable, Sendable {
             out = xs[i] + f * (xs[i + 1] - xs[i])
         }
         return unitsPerSecond < 0 ? -out : out
+    }
+
+    /// Pan/tilt speed at `zoom` as a share of the table's speed. A lens's field of view narrows by about the
+    /// same share for every step of zoom, so the slowdown is taken as exponential in the zoom position.
+    public func panTiltFactor(atZoom zoom: Double) -> Double {
+        guard let z = zoomSlowdown, z.factor > 0, z.zoomedIn != z.zoomedOut, abs(z.factor - 1) > 0.05 else { return 1 }
+        let x = (zoom - Double(z.zoomedOut)) / Double(z.zoomedIn - z.zoomedOut)
+        return min(max(pow(z.factor, x), 0.15), 1.5)
+    }
+
+    /// Units per second for `step` with the lens at `zoom` (pan and tilt allow for the camera's speed by zoom).
+    public func speed(_ a: Axis, step: Double, zoom: Double) -> Double {
+        a == .zoom ? speed(a, step: step) : speed(a, step: step) * panTiltFactor(atZoom: zoom)
+    }
+
+    /// The step that gives `unitsPerSecond` with the lens at `zoom`.
+    public func step(_ a: Axis, for unitsPerSecond: Double, zoom: Double) -> Double {
+        a == .zoom ? step(a, for: unitsPerSecond) : step(a, for: unitsPerSecond / panTiltFactor(atZoom: zoom))
     }
 
     /// Folds in one observation: the axis was held at `step` and really moved at `measured` units/second.

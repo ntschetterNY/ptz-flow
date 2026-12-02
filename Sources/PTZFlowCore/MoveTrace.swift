@@ -164,11 +164,13 @@ public struct MoveTrace: Codable, Sendable {
                 let steps = segments.map(\.step)
                 guard let lo = steps.min(), let hi = steps.max(), lo * hi > 0 else { continue }
                 var weighted = 0.0, predicted = 0.0
+                // Pan and tilt run slower zoomed in (the camera's speed by zoom); the map's table is zoomed out.
+                let zoomMid = Double(s0.pose.zoom + s1.pose.zoom) / 2
                 for (n, seg) in segments.enumerated() {
                     let end = n + 1 < segments.count ? segments[n + 1].t : t1
                     let d = end - seg.t
                     weighted += Double(seg.step) * d
-                    predicted += map.speed(a, step: Double(seg.step)) * d
+                    predicted += map.speed(a, step: Double(seg.step), zoom: zoomMid) * d
                 }
                 let mean = weighted / (t1 - t0)
                 guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
