@@ -579,8 +579,12 @@ public final class MoveEngine: @unchecked Sendable {
         var zoomRatio = 1.0
         var zoomPickedAt = 0.0
         if !zoomFinished, duration > 0 {
+            // Run time that keeps pace with the curve through its middle half: a straight-line move gets the
+            // whole duration, an S-curve (which does most of its travel in the middle) a shorter, centred run.
+            let middle = easing.value(0.75) - easing.value(0.25)
+            let target = min(duration, duration * 0.5 / max(middle, 0.3))
             var n = 15
-            for s in 1...15 where abs(zoomJourney) / map.speed(.zoom, step: Double(s)) <= duration * 0.85 { n = s; break }
+            for s in 1...15 where abs(zoomJourney) / map.speed(.zoom, step: Double(s)) <= target { n = s; break }
             let run = min(abs(zoomJourney) / map.speed(.zoom, step: Double(n)), duration)
             zoomStart = (duration - run) / 2
             zoomEnd = zoomStart + run
