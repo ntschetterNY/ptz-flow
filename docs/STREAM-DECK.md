@@ -6,11 +6,50 @@ The plugin talks to PTZ Flow on the same Mac (`127.0.0.1:7350`), so **Stream Dec
 
 ## Install
 
-1. Get `io.github.ntschetterny.ptzflow.streamDeckPlugin`. It's attached to each [GitHub release](https://github.com/ntschetterNY/ptz-flow/releases) as `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin`. You can also build it yourself (see below).
-2. Double-click it. Stream Deck asks whether to install **PTZ Flow**. Click **Install**.
-3. In Stream Deck's action list on the right, open the **PTZ Flow** group.
+A printable, step-by-step version of this guide is published at https://claude.ai/artifact/7LBFXWbEypNyacdGRpBW8F (private until shared).
 
-No Elgato account or Marketplace approval is needed. To update, double-click a newer file; your keys keep their settings.
+### From a fresh clone (recommended)
+
+You need Apple's developer tools (`xcode-select --install`) and **Node.js 20 or later** (`node -v` to check; install the LTS from nodejs.org or `brew install node`).
+
+1. Open Terminal and start in your home folder. Working from `~` avoids the Desktop and Documents folders, which macOS protects:
+
+   ```bash
+   cd ~
+   ```
+
+   If Terminal says **Operation not permitted**, open System Settings › Privacy & Security › **Full Disk Access**, turn on **Terminal** (add it with **+** from Applications › Utilities if it isn't listed), quit Terminal with ⌘Q, reopen it and run `cd ~` again.
+
+2. Get the code (or `cd ~/ptz-flow && git pull` if you cloned it here before):
+
+   ```bash
+   git clone https://github.com/ntschetterNY/ptz-flow.git
+   cd ptz-flow
+   ```
+
+3. Build and install the app. This quits the old copy, replaces `/Applications/PTZ Flow.app` and opens the new one:
+
+   ```bash
+   scripts/update-from-source.sh
+   ```
+
+   Check it: `http://127.0.0.1:7350/state` in Safari on the same Mac should start with `{"connected"` and show version 0.6.0 or later.
+
+4. With the Stream Deck app open, build and install the plugin. Stream Deck asks whether to install **PTZ Flow**; click **Install**:
+
+   ```bash
+   scripts/build-stream-deck-plugin.sh --install
+   ```
+
+5. In Stream Deck's action list on the right, open the **PTZ Flow** group.
+
+To update later, run the same two scripts again from `~/ptz-flow`. Your keys keep their settings.
+
+### From a release file
+
+When a [GitHub release](https://github.com/ntschetterNY/ptz-flow/releases) has `PTZ-Flow-Stream-Deck-v<version>.streamDeckPlugin` attached, double-click it and click **Install**. You can also double-click `build/io.github.ntschetterny.ptzflow.streamDeckPlugin` from a build to install it on another Mac.
+
+No Elgato account or Marketplace approval is needed.
 
 ## The actions
 
@@ -83,6 +122,9 @@ The plugin replaces the Web Requests keys from the earlier setup guide. Both wor
 
 ## Troubleshooting
 
+- **Terminal says "Operation not permitted".** Give Terminal Full Disk Access (see Install), quit it with ⌘Q, reopen it and start with `cd ~`.
+- **`npm: command not found`, or the plugin build fails on Node.** Install Node.js 20 or later, reopen Terminal, and run the plugin build again.
+- **Stream Deck won't install the plugin.** Update the Stream Deck app to 7.1 or later.
 - **Every key says Offline.** Open PTZ Flow. If it is open, check `http://127.0.0.1:7350/state` in a browser on the same Mac. It should show a page of text starting with `{"connected"`. If it says "unknown route", PTZ Flow is older than 0.6.0; update it.
 - **A scene key never turns red.** PTZ Flow lights the scene it last switched to. If someone changes scenes in Ecamm directly, the key doesn't know. Also check the Ecamm switch worked: PTZ Flow's log shows "Ecamm scene → …".
 - **A preset key has no picture.** In PTZ Flow, press **Save end point** on that preset (or Go to it once). The key picks up the new picture within about 30 seconds.
