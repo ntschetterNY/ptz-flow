@@ -889,5 +889,34 @@ final class CameraLagTests: XCTestCase {
         XCTAssertLessThan(pan, 900 + 25, "pan overshot to \(pan)")
         XCTAssertGreaterThan(tilt, -300 - 25, "tilt overshot to \(tilt)")
     }
-}
 
+    /// A zoom that takes a while to reach full speed must not be sped up mid-zoom and run past the end
+    /// (0.11.3 measured the still-ramping zoom as "slow", picked a faster step and overshot by a quarter).
+    func testZoomDoesNotOvershootWithASlowRamp() async {
+        let cam = SimulatedCamera()
+        cam.ramp = 0.3
+        var c = MotionCalibration()
+        c.latency = 0.3
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let start = await engine.perform(Move(id: "a", name: "a", end: Pose(pan: 0, tilt: 0, zoom: 8000), duration: 3, easing: .swift))
+        XCTAssertEqual(start, .arrived)
+        let sampler = Task { () -> Int in
+            var lowest = Int.max
+            while !Task.isCancelled {
+                lowest = min(lowest, cam.pose.zoom)
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return lowest
+        }
+        let outcome = await engine.perform(Move(id: "w", name: "w", end: Pose(pan: 400, tilt: 0, zoom: 1000), duration: 3, easing: .swift))
+        sampler.cancel()
+        let lowest = await sampler.value
+        XCTAssertEqual(outcome, .arrived)
+        XCTAssertGreaterThan(lowest, 1000 - 300, "zoom ran past the end point to \(lowest)")
+        if let trace = engine.lastTrace {
+            // Never sped up mid-zoom (it may only slow down).
+            let used = trace.commands.map { abs($0.zoom) }.filter { $0 != 0 }
+            XCTAssertEqual(used, used.sorted(by: >), "zoom steps \(used)")
+        }
+    }
+}

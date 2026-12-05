@@ -579,13 +579,13 @@ public final class MoveEngine: @unchecked Sendable {
         // Zoom has only 15 speeds, each 5–30% apart, and even the slowest is brisk, so easing through them shows
         // as surges. Instead the zoom runs at ONE steady step, centred in the move so it keeps pace with pan and
         // tilt, and the camera's own ramp (most of a second) softens its start and stop. It is stopped from the
-        // position readings, and re-picked only if the camera is clearly faster or slower than the map says.
+        // position readings. Its step is only ever changed to a SLOWER one (see below).
         let zoomJourney = journey[2]
         var zoomStep = 0
-        var zoomStart = 0.0, zoomEnd = 0.0
-        var zoomFinished = abs(zoomJourney) < minJourney[2]
         var zoomRatio = 1.0
         var zoomPickedAt = 0.0
+        var zoomStart = 0.0, zoomEnd = 0.0
+        var zoomFinished = abs(zoomJourney) < minJourney[2]
         if !zoomFinished, duration > 0 {
             // Run time that keeps pace with the curve through its middle half: a straight-line move gets the
             // whole duration, an S-curve (which does most of its travel in the middle) a shorter, centred run.
@@ -654,40 +654,40 @@ public final class MoveEngine: @unchecked Sendable {
                     if abs(wanted - scaleTarget[i]) > 0.03 { scaleTarget[i] = wanted }
                 }
             }
-            // Zoom: once it has had time to get up to speed (the camera's ramp is about twice its latency), measure
-            // its real speed from the readings, and re-pick the step only if it's clearly off (more than 15%) for
-            // finishing on time. At most every half second, and only in the first 60% of the run: near the end the
-            // timing of a reading matters more than the speed, and the stop below takes care of it.
-            if zoomStep != 0, !zoomFinished, pt0 - zoomPickedAt >= 0.5 || zoomPickedAt == zoomStart,
-               pt0 < zoomStart + 0.6 * (zoomEnd - zoomStart), let r = readings.value.last {
-                let since = max(zoomPickedAt - lead + lag + 2 * c.latency, t0 - 0.9)
-                let recent = readings.value.filter { $0.t >= since }
+            // Zoom faster than the map: the zoom takes about a second to reach full speed, so a speed measured
+            // mid-zoom can look too SLOW just because it's still ramping (0.11.3 trusted that, picked a faster
+            // step and under-counted how far it would still travel, so the zoom ran far past the end point and
+            // came back). It can't look too FAST that way, so only that is acted on: allow for the extra travel
+            // and, if it would finish well early, drop to a slower step.
+            if zoomStep != 0, !zoomFinished, pt0 - zoomPickedAt >= 0.5, pt0 < zoomStart + 0.6 * (zoomEnd - zoomStart),
+               let r = readings.value.last {
+                let recent = readings.value.filter { $0.t >= max(zoomPickedAt - lead + lag, t0 - 0.9) }
                 if let first = recent.first, let last = recent.last, last.t - first.t >= 0.2 {
                     let real = Double(last.pose.zoom - first.pose.zoom) / (last.t - first.t)
                     let mapped = map.speed(.zoom, step: Double(zoomStep))
-                    if (real > 0) == (mapped > 0), abs(real) > 1 {
-                        zoomRatio = min(max(real / mapped, 0.5), 2)
+                    if (real > 0) == (mapped > 0), abs(real) > abs(mapped) * 1.12 {
+                        zoomRatio = min(abs(real / mapped), 2)
                         let tau = r.t - lag
                         let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
                         let timeLeft = zoomEnd - pt0
-                        if timeLeft > 0.6, (left > 0) == (zoomJourney > 0) {
-                            let needed = left / timeLeft
-                            // Re-pick when the map is clearly wrong about this step, or the zoom is well off its plan.
-                            if abs(zoomRatio - 1) > 0.12 && abs(needed / real - 1) > 0.1 || abs(needed / real - 1) > 0.25 {
-                                let s = Int(map.step(.zoom, for: needed / zoomRatio).rounded())
-                                let picked = min(max(abs(s), 1), 15) * (zoomJourney > 0 ? 1 : -1)
-                                if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
-                            }
+                        if timeLeft > 0.6, (left > 0) == (zoomJourney > 0), abs(left / timeLeft) < abs(real) * 0.85 {
+                            let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio).rounded())
+                            let picked = min(max(s, 1), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
+                            if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
                         }
                     }
                 }
             }
-            // Zoom: stop when what's left is about what the camera covers while it slows to a stop.
+            // Zoom: stop when what's left is about what the camera covers while it slows to a stop. The stop is
+            // from the position readings, so a map that's a little off just finishes the zoom a little early or
+            // late, in the right place.
             if zoomStep != 0, !zoomFinished, pt0 >= zoomStart, let r = readings.value.last {
                 let tau = r.t - lag
                 let v = abs(map.speed(.zoom, step: Double(zoomStep))) * zoomRatio
                 let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
-                if (left > 0) != (zoomJourney > 0) || abs(left) <= v * (0.2 + hold / 2) { zoomFinished = true }
+                // `left` already allows for the lag; the motion test measured the zoom coasting about 0.3 s of travel
+                // after a stop, so only the part of that beyond the lag is added.
+                if (left > 0) != (zoomJourney > 0) || abs(left) <= v * (hold / 2 + max(0, 0.3 - lag)) { zoomFinished = true }
             }
             if zoomStep != 0, !zoomFinished, readings.value.isEmpty, pt0 >= zoomEnd { zoomFinished = true }
             var steps = [0, 0, 0]

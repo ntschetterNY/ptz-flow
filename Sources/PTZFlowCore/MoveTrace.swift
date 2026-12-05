@@ -191,7 +191,9 @@ public struct MoveTrace: Codable, Sendable {
                     while m < commands.count && Self.step(commands[m], a) == step { m += 1 }
                     defer { n = m }
                     guard step != 0, m < commands.count else { continue }
-                    let from = commands[n].t + lag + settle, until = commands[m].t + lag
+                    // Skip the camera's ramp (a zoom takes most of a second to reach speed): a run measured while
+                    // it was still speeding up looks slow and would wrongly slow the whole table down.
+                    let from = commands[n].t + lag + max(settle, 0.8), until = commands[m].t + lag
                     let inside = samples.filter { $0.t >= from && $0.t <= until }
                     guard let s0 = inside.first, let s1 = inside.last, s1.t - s0.t >= 0.25 else { continue }
                     let zoomMid = Double(s0.pose.zoom + s1.pose.zoom) / 2
