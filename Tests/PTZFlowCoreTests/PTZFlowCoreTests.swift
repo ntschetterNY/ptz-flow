@@ -241,6 +241,9 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
     private var absoluteTarget: Pose?
     private var p = (pan: 0.0, tilt: 0.0, zoom: 0.0)
     private var v = (pan: 0, tilt: 0, zoom: 0)
+    /// The camera's own speed ramp (seconds, a first-order time constant): 0 = it changes speed instantly.
+    var ramp = 0.0
+    private var av = (pan: 0.0, tilt: 0.0, zoom: 0.0)
     private var lastUpdate = Date()
     private(set) var glideSpeeds: [Int] = []
     let c = MotionCalibration()
@@ -264,9 +267,27 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
             p = (approach(p.pan, t.pan), approach(p.tilt, t.tilt), approach(p.zoom, t.zoom))
             return
         }
-        p.pan += Double(v.pan) * c.panUnitsPerSecondPerStep * speedScale * dt
-        p.tilt += Double(v.tilt) * c.tiltUnitsPerSecondPerStep * speedScale * dt
-        p.zoom += Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale * dt
+        let want = (Double(v.pan) * c.panUnitsPerSecondPerStep * speedScale,
+                    Double(v.tilt) * c.tiltUnitsPerSecondPerStep * speedScale,
+                    Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale)
+        if ramp > 0 {
+            // Move in small steps so a long gap between reads still follows the ramp.
+            var left = dt
+            while left > 0 {
+                let h = min(left, 0.005)
+                let k = 1 - exp(-h / ramp)
+                av.pan += (want.0 - av.pan) * k
+                av.tilt += (want.1 - av.tilt) * k
+                av.zoom += (want.2 - av.zoom) * k
+                p.pan += av.pan * h; p.tilt += av.tilt * h; p.zoom += av.zoom * h
+                left -= h
+            }
+        } else {
+            av = (want.0, want.1, want.2)
+            p.pan += want.0 * dt
+            p.tilt += want.1 * dt
+            p.zoom += want.2 * dt
+        }
         p.tilt = max(p.tilt, tiltMin)
         p.zoom = max(p.zoom, zoomMin)
     }
@@ -283,6 +304,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         integrate()
         v = (0, 0, 0)
+        av = (0, 0, 0)
         absoluteTarget = pose
     }
 
@@ -833,6 +855,39 @@ final class SecondMotionTestTests: XCTestCase {
         var changes = 0
         for (x, y) in zip(trace.commands, trace.commands.dropFirst()) where x.zoom != y.zoom { changes += 1 }
         XCTAssertLessThanOrEqual(changes, 2)
+    }
+}
+
+final class CameraLagTests: XCTestCase {
+    /// The real camera takes most of a second to reach a new speed. The glide sends each command early by the
+    /// camera's lag, so the camera follows the plan and slows into the end point instead of overshooting.
+    func testGlideAllowsForTheCamerasRamp() async {
+        let cam = SimulatedCamera()
+        cam.ramp = 0.25
+        var c = MotionCalibration()
+        c.latency = 0.3
+        let engine = MoveEngine(camera: cam, calibration: c)
+        let end = Pose(pan: 900, tilt: -300, zoom: 0)
+        let sampler = Task { () -> (Int, Int) in
+            var furthestPan = 0, furthestTilt = 0
+            while !Task.isCancelled {
+                let q = cam.pose
+                furthestPan = max(furthestPan, q.pan)
+                furthestTilt = min(furthestTilt, q.tilt)
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return (furthestPan, furthestTilt)
+        }
+        let outcome = await engine.perform(Move(id: "l", name: "l", end: end, duration: 3, easing: .swift))
+        sampler.cancel()
+        let (pan, tilt) = await sampler.value
+        XCTAssertEqual(outcome, .arrived)
+        guard let trace = engine.lastTrace else { return XCTFail("no trace") }
+        XCTAssertEqual(trace.lead, 0.3, accuracy: 0.001)
+        // The glide alone ends close, and never goes past the end point (no coming back).
+        XCTAssertLessThan(trace.analysis().endMiss, 45, trace.analysis().summary)
+        XCTAssertLessThan(pan, 900 + 25, "pan overshot to \(pan)")
+        XCTAssertGreaterThan(tilt, -300 - 25, "tilt overshot to \(tilt)")
     }
 }
 

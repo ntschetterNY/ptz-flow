@@ -546,6 +546,14 @@ public final class MoveEngine: @unchecked Sendable {
         let map = speedMap
         var learner = CalibrationLearner(start: from)
         var trace = MoveTrace(from: from, to: to, duration: duration, easing: easing, lag: lag)
+        // The camera follows a speed command late: the network, then its own ramp (the motion test measured
+        // 0.6-0.7 s to reach a new speed). Without allowing for that, the camera ran a third of a second behind
+        // the plan the whole move, the mid-move check read that as "too slow" and sped it up, and it then hit
+        // the end at full speed, overshot and had to come back. So every command is sent `lead` seconds early:
+        // the camera's position then follows the plan itself, and the commands finish early enough for the
+        // camera's own slow-down to land on the end point.
+        let lead = min(lag, duration * 0.25)
+        trace.lead = lead
         let started = Date()
         let readings = Locked<[MoveTrace.Sample]>([])
         let reader = Task { [camera] in
@@ -605,7 +613,7 @@ public final class MoveEngine: @unchecked Sendable {
                 let start = max(cmd.t, x)
                 let end = min(n + 1 < trace.commands.count ? trace.commands[n + 1].t : y, y)
                 if end > start {
-                    total += map.speed(a, step: Double(MoveTrace.step(cmd, a)), zoom: plannedZoom((start + end) / 2)) * (end - start)
+                    total += map.speed(a, step: Double(MoveTrace.step(cmd, a)), zoom: plannedZoom((start + end) / 2 + lead)) * (end - start)
                 }
             }
             return total
@@ -614,12 +622,17 @@ public final class MoveEngine: @unchecked Sendable {
         var k = 0
         while !Task.isCancelled {
             let t0 = Double(k) * hold
-            guard t0 < duration else { break }
-            let t1 = min(t0 + hold, duration)
-            let pNow = duration > 0 ? t0 / duration : 1
+            // pt0..pt1: the part of the plan this command is for (sent `lead` early).
+            let pt0 = t0 + lead
+            guard pt0 < duration else { break }
+            let pt1 = min(pt0 + hold, duration)
+            let pNow = duration > 0 ? pt0 / duration : 1
             progress(pNow * 0.97)
 
-            if let r = readings.value.last, pNow >= 0.12, pNow < 0.8, t0 - lastCheck >= 0.45 {
+            // Mid-move check. Not until the camera has had time to get up to speed (its ramp is about twice the
+            // lag), and only gently: the speed map is measured now, so a big correction is more likely a late
+            // or sparse reading (a VPN gives one every quarter second) than a real error.
+            if let r = readings.value.last, pNow >= 0.25, pNow < 0.75, t0 >= 2 * lag + 0.2, t0 - lastCheck >= 0.45 {
                 lastCheck = t0
                 let tau = r.t - lag // the commands this reading reflects were sent up to here
                 for (i, a) in axes.enumerated() where a != .zoom && abs(journey[i]) >= minJourney[i] {
@@ -628,8 +641,8 @@ public final class MoveEngine: @unchecked Sendable {
                     guard abs(promised) >= abs(journey[i]) * 0.05, (promised > 0) == (done > 0) || done == 0 else { continue }
                     // How the camera really compares with the map, on this axis, in this move.
                     // Within 10% counts as right: the reading's timing isn't exact enough to tell smaller errors.
-                    var m = min(max(done / promised, 0.5), 2)
-                    if abs(m - 1) < 0.1 { m = 1 }
+                    var m = min(max(done / promised, 0.7), 1.4)
+                    if abs(m - 1) < 0.15 { m = 1 }
                     let inFlight = m * commanded(a, from: tau, to: t0)
                     let leftNeeded = journey[i] - done - inFlight
                     let leftPlanned = journey[i] * (1 - easing.value(pNow))
@@ -637,7 +650,7 @@ public final class MoveEngine: @unchecked Sendable {
                     // Position error left over after allowing for the camera's real speed, within 5% left alone.
                     var r = leftNeeded / leftPlanned
                     if abs(r - 1) < 0.05 { r = 1 }
-                    let wanted = min(max(r, 0.6), 1.6) / m
+                    let wanted = min(max(min(max(r, 0.8), 1.25) / m, 0.75), 1.33)
                     if abs(wanted - scaleTarget[i]) > 0.03 { scaleTarget[i] = wanted }
                 }
             }
@@ -645,9 +658,9 @@ public final class MoveEngine: @unchecked Sendable {
             // its real speed from the readings, and re-pick the step only if it's clearly off (more than 15%) for
             // finishing on time. At most every half second, and only in the first 60% of the run: near the end the
             // timing of a reading matters more than the speed, and the stop below takes care of it.
-            if zoomStep != 0, !zoomFinished, t0 - zoomPickedAt >= 0.5 || zoomPickedAt == zoomStart,
-               t0 < zoomStart + 0.6 * (zoomEnd - zoomStart), let r = readings.value.last {
-                let since = max(zoomPickedAt + lag + 2 * c.latency, t0 - 0.9)
+            if zoomStep != 0, !zoomFinished, pt0 - zoomPickedAt >= 0.5 || zoomPickedAt == zoomStart,
+               pt0 < zoomStart + 0.6 * (zoomEnd - zoomStart), let r = readings.value.last {
+                let since = max(zoomPickedAt - lead + lag + 2 * c.latency, t0 - 0.9)
                 let recent = readings.value.filter { $0.t >= since }
                 if let first = recent.first, let last = recent.last, last.t - first.t >= 0.2 {
                     let real = Double(last.pose.zoom - first.pose.zoom) / (last.t - first.t)
@@ -656,38 +669,38 @@ public final class MoveEngine: @unchecked Sendable {
                         zoomRatio = min(max(real / mapped, 0.5), 2)
                         let tau = r.t - lag
                         let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
-                        let timeLeft = zoomEnd - t0
+                        let timeLeft = zoomEnd - pt0
                         if timeLeft > 0.6, (left > 0) == (zoomJourney > 0) {
                             let needed = left / timeLeft
                             // Re-pick when the map is clearly wrong about this step, or the zoom is well off its plan.
                             if abs(zoomRatio - 1) > 0.12 && abs(needed / real - 1) > 0.1 || abs(needed / real - 1) > 0.25 {
                                 let s = Int(map.step(.zoom, for: needed / zoomRatio).rounded())
                                 let picked = min(max(abs(s), 1), 15) * (zoomJourney > 0 ? 1 : -1)
-                                if picked != zoomStep { zoomStep = picked; zoomPickedAt = t0 }
+                                if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
                             }
                         }
                     }
                 }
             }
             // Zoom: stop when what's left is about what the camera covers while it slows to a stop.
-            if zoomStep != 0, !zoomFinished, t0 >= zoomStart, let r = readings.value.last {
+            if zoomStep != 0, !zoomFinished, pt0 >= zoomStart, let r = readings.value.last {
                 let tau = r.t - lag
                 let v = abs(map.speed(.zoom, step: Double(zoomStep))) * zoomRatio
                 let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
                 if (left > 0) != (zoomJourney > 0) || abs(left) <= v * (0.2 + hold / 2) { zoomFinished = true }
             }
-            if zoomStep != 0, !zoomFinished, readings.value.isEmpty, t0 >= zoomEnd { zoomFinished = true }
+            if zoomStep != 0, !zoomFinished, readings.value.isEmpty, pt0 >= zoomEnd { zoomFinished = true }
             var steps = [0, 0, 0]
-            steps[2] = zoomFinished || t0 < zoomStart ? 0 : zoomStep
+            steps[2] = zoomFinished || pt0 < zoomStart ? 0 : zoomStep
             for i in 0..<2 {
-                // The rescale eases in at no more than 1.0 per second, so it never shows as a bump.
-                let cap = 1.0 * hold
+                // The rescale eases in at no more than 0.5 per second, so it never shows as a bump.
+                let cap = 0.5 * hold
                 scale[i] += min(max(scaleTarget[i] - scale[i], -cap), cap)
                 let a = axes[i]
-                let slice = t1 - t0
+                let slice = pt1 - pt0
                 let speed = slice > 0 && duration > 0
-                    ? journey[i] * (easing.value(t1 / duration) - easing.value(t0 / duration)) / slice * scale[i] : 0
-                steps[i] = steppers[i].next(map.step(a, for: speed, zoom: plannedZoom((t0 + t1) / 2)), now: t0)
+                    ? journey[i] * (easing.value(pt1 / duration) - easing.value(pt0 / duration)) / slice * scale[i] : 0
+                steps[i] = steppers[i].next(map.step(a, for: speed, zoom: plannedZoom((pt0 + pt1) / 2)), now: t0)
             }
             let cmd = MoveTrace.Command(t: Date().timeIntervalSince(started), pan: steps[0], tilt: steps[1], zoom: steps[2])
             camera.drive(panSpeed: cmd.pan, tiltSpeed: cmd.tilt, zoomSpeed: cmd.zoom)

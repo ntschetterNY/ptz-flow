@@ -27,6 +27,9 @@ public struct MoveTrace: Codable, Sendable {
     public var easing: Easing
     /// Motor lag used for the plan (seconds): a command sent at t shows up in the position at about t + lag.
     public var lag: Double
+    /// How far ahead of the plan the commands were sent (seconds). The camera takes about this long to follow a
+    /// command, so with a lead the camera's position at t matches the plan at t - lag + lead.
+    public var lead: Double = 0
     public var samples: [Sample] = []
     public var commands: [Command] = []
 
@@ -66,7 +69,7 @@ public struct MoveTrace: Codable, Sendable {
     public var csv: String {
         var rows = ["time_s,kind,pan,tilt,zoom,planned_pan,planned_tilt,planned_zoom"]
         func planned(_ t: Double) -> Pose {
-            from.interpolated(to: to, fraction: easing.value(duration > 0 ? (t - lag) / duration : 1))
+            from.interpolated(to: to, fraction: easing.value(duration > 0 ? (t - lag + lead) / duration : 1))
         }
         var events: [(Double, String)] = []
         for c in commands { events.append((c.t, String(format: "%.3f,cmd,%d,%d,%d,,,", c.t, c.pan, c.tilt, c.zoom))) }
@@ -111,14 +114,14 @@ public struct MoveTrace: Codable, Sendable {
         guard abs(j) >= (a == .zoom ? 200 : 24), duration > 0 else { return result }
         // Lag: how far behind or ahead of the plan the camera was, as a share of the journey.
         for s in samples {
-            let planned = easing.value((s.t - lag) / duration)
+            let planned = easing.value((s.t - lag + lead) / duration)
             let actual = (Self.coord(s.pose, a) - Self.coord(from, a)) / j
             if planned > 0.05 && planned < 0.95 { result.worstLag = max(result.worstLag, abs(actual - planned) * 100) }
         }
         // Speed vs plan through the middle of the move, where the plan's speed is well above zero.
         var ratios: [Double] = []
         for m in measuredSpeeds(a) {
-            let p = (m.t - lag) / duration
+            let p = (m.t - lag + lead) / duration
             guard p > 0.15, p < 0.85 else { continue }
             let plannedSpeed = j * easing.slope(p) / duration
             guard abs(plannedSpeed) > 1e-6 else { continue }
