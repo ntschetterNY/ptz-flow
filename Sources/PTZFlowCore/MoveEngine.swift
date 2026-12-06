@@ -591,17 +591,23 @@ public final class MoveEngine: @unchecked Sendable {
             // whole duration, an S-curve (which does most of its travel in the middle) a shorter, centred run.
             let middle = easing.value(0.75) - easing.value(0.25)
             let target = min(duration, duration * 0.5 / max(middle, 0.3))
-            // The zoom slows down toward telephoto, so a step's run time is the journey taken slice by slice at
-            // the speed for each slice's zoom position.
-            var path = 0.0
-            for q in 0..<64 {
-                let z = Double(from.zoom) + zoomJourney * (Double(q) + 0.5) / 64
-                path += abs(zoomJourney) / 64 / map.zoomFactor(atZoom: z)
+            // The zoom's top speed drops toward telephoto, so a step's run time is the journey taken slice by
+            // slice at the speed that step really gets at each slice's zoom position.
+            func runTime(_ s: Int) -> Double {
+                var total = 0.0
+                for q in 0..<64 {
+                    let z = Double(from.zoom) + zoomJourney * (Double(q) + 0.5) / 64
+                    total += abs(zoomJourney) / 64 / max(abs(map.speed(.zoom, step: Double(s), zoom: z)), 1)
+                }
+                return total
             }
+            // If even the fastest step can't keep pace through the middle half (a long zoom into telephoto),
+            // spread the zoom over the whole move instead, at a calmer step, rather than surge mid-range.
+            let goal = runTime(15) <= target ? target : max(duration, runTime(15) * 1.05)
             var n = 15
-            for s in 1...15 where path / map.speed(.zoom, step: Double(s)) <= target { n = s; break }
-            let run = min(path / map.speed(.zoom, step: Double(n)), duration)
-            zoomStart = (duration - run) / 2
+            for s in 1...15 where runTime(s) <= goal { n = s; break }
+            let run = runTime(n)
+            zoomStart = max((duration - run) / 2, 0)
             zoomEnd = zoomStart + run
             zoomStep = zoomJourney > 0 ? n : -n
             zoomPickedAt = zoomStart
@@ -632,9 +638,15 @@ public final class MoveEngine: @unchecked Sendable {
             let t0 = Double(k) * hold
             // pt0..pt1: the part of the plan this command is for (sent `lead` early).
             let pt0 = t0 + lead
-            guard pt0 < duration else { break }
+            // Past the end of the plan only a zoom that is still on its way keeps going (a long zoom into
+            // telephoto can take longer than the move): stopping it and finishing later shows as a pause and a
+            // second zoom.
+            if pt0 >= duration {
+                let zoomRunning = zoomStep != 0 && !zoomFinished && pt0 < max(zoomEnd, duration) + 2
+                guard zoomRunning, !readings.value.isEmpty else { break }
+            }
             let pt1 = min(pt0 + hold, duration)
-            let pNow = duration > 0 ? pt0 / duration : 1
+            let pNow = duration > 0 ? min(pt0 / duration, 1) : 1
             progress(pNow * 0.97)
 
             // Mid-move check. Not until the camera has had time to get up to speed (its ramp is about twice the
@@ -675,13 +687,14 @@ public final class MoveEngine: @unchecked Sendable {
                     let zNow = Double(r.pose.zoom)
                     let mapped = map.speed(.zoom, step: Double(zoomStep), zoom: Double(first.pose.zoom + last.pose.zoom) / 2)
                     if (real > 0) == (mapped > 0), abs(real) > abs(mapped) * 1.12 {
-                        zoomRatio = min(abs(real / mapped), 2)
+                        zoomRatio = min(abs(real / mapped), 1.5)
                         let tau = r.t - lag
                         let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
                         let timeLeft = zoomEnd - pt0
                         if timeLeft > 0.6, (left > 0) == (zoomJourney > 0), abs(left / timeLeft) < abs(real) * 0.85 {
                             let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio, zoom: zNow).rounded())
-                            let picked = min(max(s, 1), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
+                            // A few steps at a time: a big drop shows as the zoom suddenly crawling.
+                            let picked = min(max(s, 1, abs(zoomStep) - 4), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
                             if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
                         }
                     }

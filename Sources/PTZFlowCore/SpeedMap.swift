@@ -21,15 +21,18 @@ public struct SpeedMap: Codable, Equatable, Sendable {
     public var samples: [Int] = [0, 0, 0]
     /// The camera's "speed by zoom" setting, as the motion test measured it. nil until measured (no effect).
     public var zoomSlowdown: ZoomSlowdown?
-    /// The zoom's real speed at each position in `zoomPositions`, as a share of the table's (the table is
-    /// measured mid-range). The BirdDog's zoom slows down a lot near telephoto. nil = the built-in estimate.
-    public var zoomFalloff: [Double]?
+    /// The fastest the zoom can run at each position in `zoomPositions`, as a share of the table's top speed.
+    /// The BirdDog's zoom has a lower top speed toward telephoto: there the fast steps all run at about that
+    /// cap, while the slow steps (under it) are hardly affected. nil = the built-in estimate.
+    /// (0.11.6 kept a plain slowdown factor under `zoomFalloff`; that model was wrong and is no longer read.)
+    public var zoomCap: [Double]?
 
-    /// Zoom positions where `zoomFalloff` is kept (every 2048, wide end to tele end).
+    /// Zoom positions where `zoomCap` is kept (every 2048, wide end to tele end).
     public static let zoomPositions: [Double] = stride(from: 0.0, through: 16384, by: 2048).map { $0 }
-    /// Measured on the church's BirdDog X1 Ultra from move records (2026-12-06): full speed up to the middle of
-    /// the range, about 90% at 12288, 55% at 14336 and under 30% at the tele end.
-    public static let defaultZoomFalloff: [Double] = [1, 1, 1, 1, 1, 1, 0.9, 0.55, 0.28]
+    /// Measured on the church's BirdDog X1 Ultra from move records (2026-12-06): steps 13-15 reach full speed up
+    /// to the middle of the range, about 65% of it at 12288, a third at 14336 and a quarter at the tele end,
+    /// while step 1 runs at nearly its full speed (about 650 of 700 units/s) all the way to tele.
+    public static let defaultZoomCap: [Double] = [1, 1, 1, 1, 1, 0.9, 0.65, 0.33, 0.25]
 
     /// Pan and tilt at the same step move slower when zoomed in, so the picture moves at about the same pace.
     /// The table above holds the speeds zoomed out (where the motion test measures them).
@@ -146,41 +149,54 @@ public struct SpeedMap: Codable, Equatable, Sendable {
         return min(max(pow(z.factor, x), 0.15), 1.5)
     }
 
-    /// The zoom's speed at zoom position `zoom` as a share of the table's (1 mid-range, much less near tele).
-    public func zoomFactor(atZoom zoom: Double) -> Double {
+    /// The zoom's top speed (units/s) with the lens at `zoom`.
+    public func zoomTopSpeed(atZoom zoom: Double) -> Double {
         let xs = Self.zoomPositions
-        let ys = (zoomFalloff?.count == xs.count ? zoomFalloff : nil) ?? Self.defaultZoomFalloff
+        let ys = (zoomCap?.count == xs.count ? zoomCap : nil) ?? Self.defaultZoomCap
         let z = min(max(zoom, xs[0]), xs[xs.count - 1])
         let i = min(Int(z / 2048), xs.count - 2)
         let f = (z - xs[i]) / (xs[i + 1] - xs[i])
-        return min(max(ys[i] + f * (ys[i + 1] - ys[i]), 0.08), 1.5)
+        return min(max(ys[i] + f * (ys[i + 1] - ys[i]), 0.05), 1) * topZoomSpeed
     }
 
-    /// Folds in one zoom observation made near zoom position `zoom`: the zoom really ran at `ratio` times what
-    /// the map (table and falloff together) predicted there.
-    public mutating func learnZoomFalloff(at zoom: Double, ratio: Double, weight: Double = 0.3) {
-        guard ratio.isFinite, ratio > 0 else { return }
-        let r = min(max(ratio, 0.5), 2)
+    var topZoomSpeed: Double { max(zoom.max() ?? 1, 1) }
+
+    /// Folds in one zoom observation near zoom position `zoom`: held at `step`, it really ran at `measured`
+    /// units/s. Only what says something about the cap is used: a step at or over the cap shows the cap, and a
+    /// step clearly slower than its table speed shows a cap below it.
+    public mutating func learnZoomCap(at zoom: Double, step: Int, measured: Double, weight: Double = 0.3) {
+        let m = abs(measured)
+        guard m.isFinite, m > 0, step != 0 else { return }
+        let base = abs(speed(.zoom, step: Double(step)))
+        let cap = zoomTopSpeed(atZoom: zoom)
+        guard base > cap * 1.05 || m < base * 0.85 || m > cap * 1.05 else { return }
+        let target = min(m, base)
         let xs = Self.zoomPositions
-        var ys = (zoomFalloff?.count == xs.count ? zoomFalloff : nil) ?? Self.defaultZoomFalloff
+        var ys = (zoomCap?.count == xs.count ? zoomCap : nil) ?? Self.defaultZoomCap
         let z = min(max(zoom, xs[0]), xs[xs.count - 1])
         let i = min(Int(z / 2048), xs.count - 2)
         let f = (z - xs[i]) / (xs[i + 1] - xs[i])
-        ys[i] = min(max(ys[i] * (1 + weight * (1 - f) * (r - 1)), 0.08), 1.5)
-        ys[i + 1] = min(max(ys[i + 1] * (1 + weight * f * (r - 1)), 0.08), 1.5)
-        zoomFalloff = ys
+        let delta = weight * (target - cap) / topZoomSpeed
+        ys[i] = min(max(ys[i] + delta * (1 - f), 0.05), 1)
+        ys[i + 1] = min(max(ys[i + 1] + delta * f, 0.05), 1)
+        zoomCap = ys
     }
 
     /// Units per second for `step` with the lens at `zoom`: pan and tilt allow for the camera's speed by zoom,
-    /// zoom for how much slower the lens runs near telephoto.
+    /// zoom for its lower top speed near telephoto.
     public func speed(_ a: Axis, step: Double, zoom: Double) -> Double {
-        a == .zoom ? speed(a, step: step) * zoomFactor(atZoom: zoom) : speed(a, step: step) * panTiltFactor(atZoom: zoom)
+        guard a == .zoom else { return speed(a, step: step) * panTiltFactor(atZoom: zoom) }
+        let v = speed(a, step: step)
+        return v < 0 ? -min(-v, zoomTopSpeed(atZoom: zoom)) : min(v, zoomTopSpeed(atZoom: zoom))
     }
 
-    /// The step that gives `unitsPerSecond` with the lens at `zoom`.
+    /// The step that gives `unitsPerSecond` with the lens at `zoom`. For zoom, asking for more than the cap gets
+    /// the slowest step that reaches it (a faster one would go no faster there).
     public func step(_ a: Axis, for unitsPerSecond: Double, zoom: Double) -> Double {
-        a == .zoom ? step(a, for: unitsPerSecond / zoomFactor(atZoom: zoom))
-            : step(a, for: unitsPerSecond / panTiltFactor(atZoom: zoom))
+        guard a == .zoom else { return step(a, for: unitsPerSecond / panTiltFactor(atZoom: zoom)) }
+        let cap = zoomTopSpeed(atZoom: zoom)
+        let v = min(abs(unitsPerSecond), cap * 0.999)
+        return unitsPerSecond < 0 ? -step(a, for: v) : step(a, for: v)
     }
 
     /// Folds in one observation: the axis was held at `step` and really moved at `measured` units/second.

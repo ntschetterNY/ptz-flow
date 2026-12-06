@@ -241,8 +241,8 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
     private var absoluteTarget: Pose?
     private var p = (pan: 0.0, tilt: 0.0, zoom: 0.0)
     private var v = (pan: 0, tilt: 0, zoom: 0)
-    /// Zoom speed as a share of full speed at each zoom position (like the BirdDog slowing toward telephoto).
-    var zoomFalloff: ((Double) -> Double)?
+    /// The zoom's top speed (units/s) at each zoom position (like the BirdDog's lower top speed toward telephoto).
+    var zoomCap: ((Double) -> Double)?
     /// The camera's own speed ramp (seconds, a first-order time constant): 0 = it changes speed instantly.
     var ramp = 0.0
     private var av = (pan: 0.0, tilt: 0.0, zoom: 0.0)
@@ -254,6 +254,11 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         integrate()
         return Pose(pan: Int(p.pan.rounded()), tilt: Int(p.tilt.rounded()), zoom: Int(p.zoom.rounded()))
+    }
+
+    static func capped(_ v: Double, _ cap: Double?) -> Double {
+        guard let cap else { return v }
+        return v < 0 ? -min(-v, cap) : min(v, cap)
     }
 
     private func integrate() {
@@ -271,7 +276,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         }
         let want = (Double(v.pan) * c.panUnitsPerSecondPerStep * speedScale,
                     Double(v.tilt) * c.tiltUnitsPerSecondPerStep * speedScale,
-                    Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale * (zoomFalloff?(p.zoom) ?? 1))
+                    Self.capped(Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale, zoomCap?(p.zoom)))
         if ramp > 0 {
             // Move in small steps so a long gap between reads still follows the ramp.
             var left = dt
@@ -926,28 +931,42 @@ final class CameraLagTests: XCTestCase {
 }
 
 final class ZoomFalloffTests: XCTestCase {
-    func testFalloffSlowsTheZoomNearTele() {
+    func testTheZoomHasALowerTopSpeedNearTele() {
         var map = SpeedMap()
-        XCTAssertEqual(map.zoomFactor(atZoom: 4000), 1, accuracy: 0.001)
-        XCTAssertEqual(map.zoomFactor(atZoom: 16384), 0.28, accuracy: 0.001)
-        XCTAssertEqual(map.speed(.zoom, step: 13, zoom: 16384), map.speed(.zoom, step: 13) * 0.28, accuracy: 0.01)
-        // Near tele the same speed needs a higher step.
-        XCTAssertGreaterThan(map.step(.zoom, for: 1000, zoom: 15000), map.step(.zoom, for: 1000, zoom: 6000))
-        map.learnZoomFalloff(at: 16384, ratio: 0.5)
-        XCTAssertLessThan(map.zoomFactor(atZoom: 16384), 0.28)
-        // Saved maps from before 0.11.6 still load.
-        let old = try? JSONDecoder().decode(SpeedMap.self, from: JSONEncoder().encode(SpeedMap()))
+        let top = map.speed(.zoom, step: 15)
+        XCTAssertEqual(map.zoomTopSpeed(atZoom: 4000), top, accuracy: 0.01)
+        XCTAssertEqual(map.zoomTopSpeed(atZoom: 16384), top * 0.25, accuracy: 0.01)
+        // Fast steps are capped near tele, slow ones are not.
+        XCTAssertEqual(map.speed(.zoom, step: 15, zoom: 16384), top * 0.25, accuracy: 0.01)
+        XCTAssertEqual(map.speed(.zoom, step: 15, zoom: 16384), map.speed(.zoom, step: 13, zoom: 16384), accuracy: 0.01)
+        XCTAssertEqual(map.speed(.zoom, step: 1, zoom: 16384), map.speed(.zoom, step: 1), accuracy: 0.01)
+        XCTAssertEqual(map.speed(.zoom, step: -15, zoom: 16384), -top * 0.25, accuracy: 0.01)
+        // Asking for more than the cap gets the slowest step that reaches it, not the top step.
+        XCTAssertLessThan(map.step(.zoom, for: 5000, zoom: 16384), 5)
+        XCTAssertEqual(map.step(.zoom, for: 500, zoom: 16384), map.step(.zoom, for: 500), accuracy: 0.001)
+        // A fast step seen running slower than the cap lowers it; a slow step at its table speed leaves it alone.
+        map.learnZoomCap(at: 16384, step: 15, measured: top * 0.15)
+        XCTAssertLessThan(map.zoomTopSpeed(atZoom: 16384), top * 0.25)
+        let before = map.zoomCap
+        map.learnZoomCap(at: 15000, step: 1, measured: map.speed(.zoom, step: 1) * 0.95)
+        XCTAssertEqual(map.zoomCap, before)
+        // Saved maps from 0.11.6 (with the old `zoomFalloff`) still load, and the old field is ignored.
+        var json = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(SpeedMap())) as! [String: Any]
+        json["zoomFalloff"] = [1, 1, 1, 1, 1, 1, 0.5, 0.3, 0.1]
+        let old = try? JSONDecoder().decode(SpeedMap.self, from: JSONSerialization.data(withJSONObject: json))
         XCTAssertNotNil(old)
+        XCTAssertNil(old?.zoomCap)
     }
 
-    /// Nathan's "Pulpit close" (2026-12-06): zoom 9258 to 16384 in 4.5 s. Counting the mid-range zoom speed,
-    /// 0.11.5 stopped the zoom 820 short. With the falloff it runs until it's close.
-    func testZoomToTeleFinishesCloseWithTheFalloff() async {
+    /// Nathan's "Pulpit close" (2026-12-06 10:08, on 0.11.6): zoom 9258 to 16384 in 4.5 s. 0.11.6 started at
+    /// step 15 (a mid-range surge), dropped to step 1 (a crawl), ran out of time 2,000 short, paused, and zoomed
+    /// again. Now the zoom runs at one calmer step and keeps going until it's close.
+    func testZoomToTeleIsOneSteadyRunThatFinishesClose() async {
         let cam = SimulatedCamera()
         cam.ramp = 0.25
         cam.zoomMax = 16384
         let map = SpeedMap()
-        cam.zoomFalloff = { map.zoomFactor(atZoom: $0) }
+        cam.zoomCap = { map.zoomTopSpeed(atZoom: $0) }
         var c = MotionCalibration()
         c.latency = 0.3
         let engine = MoveEngine(camera: cam, calibration: c)
@@ -956,7 +975,16 @@ final class ZoomFalloffTests: XCTestCase {
         XCTAssertEqual(outcome, .arrived)
         guard let trace = engine.lastTrace, let end = trace.samples.last else { return XCTFail("no trace") }
         XCTAssertLessThan(abs(end.pose.zoom - 16384), 400, "glide ended at zoom \(end.pose.zoom)")
-        // The verdict is about the tilt (zoom runs at one steady speed by design).
+        // One step, never the top step, and no drop to a crawl.
+        let zoomSteps = Set(trace.commands.map(\.zoom).filter { $0 != 0 })
+        XCTAssertLessThanOrEqual(zoomSteps.count, 2, "zoom steps \(zoomSteps.sorted())")
+        XCTAssertLessThan(zoomSteps.max() ?? 0, 15)
+        XCTAssertGreaterThan(zoomSteps.min() ?? 0, 3)
+        // The zoom isn't stopped and restarted.
+        let z = trace.commands.map(\.zoom)
+        if let first = z.firstIndex(where: { $0 != 0 }), let last = z.lastIndex(where: { $0 != 0 }) {
+            XCTAssertFalse(z[first...last].contains(0), "zoom stopped mid-run")
+        }
         XCTAssertEqual(trace.analysisAxis, .tilt)
     }
 

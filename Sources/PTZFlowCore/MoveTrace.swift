@@ -157,9 +157,9 @@ public struct MoveTrace: Codable, Sendable {
         guard samples.count >= 2, !commands.isEmpty else { return }
         for a in SpeedMap.Axis.allCases {
             var seen: [(step: Int, ratio: Double)] = []
-            // Zoom near telephoto runs slower than the table (which is measured mid-range): what's seen there
-            // teaches the falloff, not the table.
-            var falloffSeen: [(zoom: Double, ratio: Double)] = []
+            // Zoom near telephoto has a lower top speed than the table (which is measured mid-range): what's
+            // seen there teaches that cap, not the table.
+            var capSeen: [(zoom: Double, step: Int, speed: Double)] = []
             func isFalloff(_ z: Double) -> Bool { a == .zoom && z > 10240 }
             // Pairs of readings 0.4 s apart that start after the command in force has had time to take effect.
             var i = 0
@@ -193,12 +193,12 @@ public struct MoveTrace: Codable, Sendable {
                 guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
                 let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                 guard abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (mean > 0) else { continue }
-                if isFalloff(zoomMid) { falloffSeen.append((zoomMid, moved / predicted)) }
+                if isFalloff(zoomMid) { capSeen.append((zoomMid, Int(mean.rounded()), moved / (s1.t - s0.t))) }
                 else { seen.append((Int(abs(mean).rounded()), moved / predicted)) }
             }
             // A short steady run (a zoom now runs at one step for under a second) can fall across the fixed windows
             // above. Then measure each steady run as a whole.
-            if seen.isEmpty && falloffSeen.isEmpty {
+            if seen.isEmpty && capSeen.isEmpty {
                 var n = 0
                 while n < commands.count {
                     let step = Self.step(commands[n], a)
@@ -215,11 +215,11 @@ public struct MoveTrace: Codable, Sendable {
                     let predicted = map.speed(a, step: Double(step), zoom: zoomMid) * (s1.t - s0.t)
                     let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                     guard predicted != 0, abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (step > 0) else { continue }
-                    if isFalloff(zoomMid) { falloffSeen.append((zoomMid, moved / predicted)) }
+                    if isFalloff(zoomMid) { capSeen.append((zoomMid, step, moved / (s1.t - s0.t))) }
                     else { seen.append((abs(step), moved / predicted)) }
                 }
             }
-            for o in falloffSeen { map.learnZoomFalloff(at: o.zoom, ratio: o.ratio) }
+            for o in capSeen { map.learnZoomCap(at: o.zoom, step: o.step, measured: o.speed) }
             guard !seen.isEmpty else { continue }
             // Most of a wrong map is the whole scale being off (it was a guess), so first shift the whole axis
             // halfway toward the typical ratio, then refine the steps this move actually used.
