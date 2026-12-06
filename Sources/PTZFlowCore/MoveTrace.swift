@@ -98,8 +98,17 @@ public struct MoveTrace: Codable, Sendable {
     }
 
     /// How smoothly the move followed its plan.
+    /// The axis the verdict is about: the bigger of pan and tilt, if either moves at all. Zoom runs at one
+    /// steady step by design (it can't be eased), so measuring it against the easing curve would call every
+    /// zoom "jerky"; it's judged only when nothing else moves.
+    public var analysisAxis: SpeedMap.Axis {
+        let p = abs(journey(.pan)), t = abs(journey(.tilt))
+        if max(p, t) >= 24 { return p >= t ? .pan : .tilt }
+        return .zoom
+    }
+
     public func analysis() -> MoveAnalysis {
-        let a = mainAxis
+        let a = analysisAxis
         let j = journey(a)
         var result = MoveAnalysis(axis: a)
         if let last = samples.last {
@@ -111,7 +120,8 @@ public struct MoveTrace: Codable, Sendable {
             for (x, y) in zip(commands, commands.dropFirst()) where x.pan != y.pan || x.tilt != y.tilt || x.zoom != y.zoom { changes += 1 }
             result.speedChangesPerSecond = Double(changes) / span
         }
-        guard abs(j) >= (a == .zoom ? 200 : 24), duration > 0 else { return result }
+        result.zoomOnly = a == .zoom
+        guard a != .zoom, abs(j) >= 24, duration > 0 else { return result }
         // Lag: how far behind or ahead of the plan the camera was, as a share of the journey.
         for s in samples {
             let planned = easing.value((s.t - lag + lead) / duration)
@@ -147,6 +157,10 @@ public struct MoveTrace: Codable, Sendable {
         guard samples.count >= 2, !commands.isEmpty else { return }
         for a in SpeedMap.Axis.allCases {
             var seen: [(step: Int, ratio: Double)] = []
+            // Zoom near telephoto runs slower than the table (which is measured mid-range): what's seen there
+            // teaches the falloff, not the table.
+            var falloffSeen: [(zoom: Double, ratio: Double)] = []
+            func isFalloff(_ z: Double) -> Bool { a == .zoom && z > 10240 }
             // Pairs of readings 0.4 s apart that start after the command in force has had time to take effect.
             var i = 0
             while i < samples.count {
@@ -179,11 +193,12 @@ public struct MoveTrace: Codable, Sendable {
                 guard abs(mean) >= 1, Double(hi - lo) <= max(2, 0.2 * abs(mean)), predicted != 0 else { continue }
                 let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                 guard abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (mean > 0) else { continue }
-                seen.append((Int(abs(mean).rounded()), moved / predicted))
+                if isFalloff(zoomMid) { falloffSeen.append((zoomMid, moved / predicted)) }
+                else { seen.append((Int(abs(mean).rounded()), moved / predicted)) }
             }
             // A short steady run (a zoom now runs at one step for under a second) can fall across the fixed windows
             // above. Then measure each steady run as a whole.
-            if seen.isEmpty {
+            if seen.isEmpty && falloffSeen.isEmpty {
                 var n = 0
                 while n < commands.count {
                     let step = Self.step(commands[n], a)
@@ -200,9 +215,11 @@ public struct MoveTrace: Codable, Sendable {
                     let predicted = map.speed(a, step: Double(step), zoom: zoomMid) * (s1.t - s0.t)
                     let moved = Self.coord(s1.pose, a) - Self.coord(s0.pose, a)
                     guard predicted != 0, abs(moved) >= (a == .zoom ? 40 : 6), (moved > 0) == (step > 0) else { continue }
-                    seen.append((abs(step), moved / predicted))
+                    if isFalloff(zoomMid) { falloffSeen.append((zoomMid, moved / predicted)) }
+                    else { seen.append((abs(step), moved / predicted)) }
                 }
             }
+            for o in falloffSeen { map.learnZoomFalloff(at: o.zoom, ratio: o.ratio) }
             guard !seen.isEmpty else { continue }
             // Most of a wrong map is the whole scale being off (it was a guess), so first shift the whole axis
             // halfway toward the typical ratio, then refine the steps this move actually used.
@@ -234,9 +251,13 @@ public struct MoveAnalysis: Codable, Equatable, Sendable {
 
     public init(axis: SpeedMap.Axis) { self.axis = axis }
 
+    /// Only the zoom moved (it runs at one steady speed, so there's no curve to compare it with).
+    public var zoomOnly = false
+
     public var isSmooth: Bool { surges == 0 && wobble < 12 }
 
     public var summary: String {
+        if zoomOnly { return String(format: "Zoom only (one steady speed): ended %d off", endMiss) }
         let verdict = isSmooth ? "Smooth" : (surges > 0 ? "\(surges) jerk\(surges == 1 ? "" : "s")" : "Uneven speed")
         return String(format: "%@: speed wobble %.0f%%, up to %.0f%% off the plan, ended %d off, %.0f speed changes/s",
                       verdict, wobble, worstLag, endMiss, speedChangesPerSecond)

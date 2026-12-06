@@ -30,6 +30,9 @@ public struct MotionProbeReport: Codable, Sendable {
     /// Zoom positions of the two "speed by zoom" measurements.
     public var zoomedOutAt: Int?
     public var zoomedInAt: Int?
+    /// Zoom speed at each of SpeedMap.zoomPositions as a share of its mid-range speed (from one steady zoom
+    /// run to the tele end). nil if not measured.
+    public var zoomFalloff: [Double]?
 
     public init() {}
 
@@ -48,6 +51,7 @@ public struct MotionProbeReport: Codable, Sendable {
             map.setValues(a, ys)
             map.samples[a.rawValue] = max(map.samples[a.rawValue], measured.count)
         }
+        if let f = zoomFalloff, f.count == SpeedMap.zoomPositions.count { map.zoomFalloff = f }
         if let f = panSpeedZoomedIn, f > 0 {
             map.zoomSlowdown = SpeedMap.ZoomSlowdown(zoomedOut: zoomedOutAt ?? 1500, zoomedIn: zoomedInAt ?? 11000,
                                                       factor: abs(f - 1) > 0.1 ? f : 1)
@@ -123,6 +127,10 @@ public struct MotionProbeReport: Codable, Sendable {
         if let r = panSpeedZoomedIn, abs(r - 1) > 0.1 {
             out.append(String(format: "Pan moves %.0f%% %@ when zoomed in than zoomed out at the same step. That's the camera's \"speed by zoom\" setting: it changes pan speed as the zoom changes, which fights a move that pans and zooms together. PTZ Flow now allows for it, but turning it off in the BirdDog web page (PTZ settings) is still better.", abs(r - 1) * 100, r < 1 ? "slower" : "faster"))
         }
+        if let f = zoomFalloff, let tele = f.last, tele < 0.85 {
+            let i = f.firstIndex { $0 < 0.9 } ?? f.count - 1
+            out.append(String(format: "Zoom slows down near telephoto: past zoom %d it gets slower, and at the tele end it runs at %.0f%% of its mid-range speed at the same step. PTZ Flow allows for that when it picks a zoom speed and decides when to stop.", Int(SpeedMap.zoomPositions[max(i - 1, 0)]), tele * 100))
+        }
         if readInterval > 0.1 {
             out.append(String(format: "Position readings are slow (one every %.0f ms). That usually means a VPN or a busy network. The speeds above are still right, but run the test again on the church network for the best numbers.", readInterval * 1000))
         }
@@ -140,6 +148,10 @@ public struct MotionProbeReport: Codable, Sendable {
             let name = "\(l.axis)".padding(toLength: 5, withPad: " ", startingAt: 0)
             lines.append(name + String(format: " %4d %8.1f %8.2f %9.1f %6.0f", l.step, l.speed, l.rampTime, l.wobble, l.coast))
         }
+        if let f = zoomFalloff {
+            lines += ["", "Zoom speed by zoom position (share of mid-range speed):"]
+            for (z, v) in zip(SpeedMap.zoomPositions, f) { lines.append(String(format: "zoom %5d  %4.2f", Int(z), v)) }
+        }
         return lines.joined(separator: "\n") + "\n"
     }
 }
@@ -153,6 +165,10 @@ public final class MotionProbe: @unchecked Sendable {
     public var panSteps = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96, 128, 160, 192, 255]
     public var tiltSteps = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 255]
     public var zoomSteps = Array(1...15)
+    /// Whether to measure how the zoom slows down toward telephoto (one steady zoom run, about 10 s).
+    public var measureZoomFalloff = true
+    /// Step for that run.
+    public var falloffStep = 11
     /// Longest a single step is held (seconds). Shortened in tests.
     public var maxHold = 3.0
     public var minHold = 1.0
@@ -184,7 +200,7 @@ public final class MotionProbe: @unchecked Sendable {
         }
         defer { reader.cancel() }
 
-        let total = Double(panSteps.count + tiltSteps.count + zoomSteps.count + 4)
+        let total = Double(panSteps.count + tiltSteps.count + zoomSteps.count + 5)
         var done = 0.0
         func tick(_ what: String) { done += 1; progress(min(done / total, 0.99), what) }
 
@@ -242,10 +258,53 @@ public final class MotionProbe: @unchecked Sendable {
                 tick("Zoom step \(s)")
             }
         }
+        // Zoom speed by position: one steady step from mid-range to the tele end. The BirdDog's zoom slows down
+        // a lot toward telephoto, which the step sweep above (done mid-range) can't see.
+        if measureZoomFalloff && !Task.isCancelled {
+            await camera.rush(to: Pose(pan: start.pan, tilt: start.tilt, zoom: 6000))
+            await waitUntilStill(timeout: 1.5)
+            let sent = Date()
+            camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: falloffStep)
+            var lastZoom = -1, sameSince = Date()
+            while !Task.isCancelled, Date().timeIntervalSince(sent) < 16 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let z = samples.value.last?.pose.zoom else { continue }
+                if z >= 16384 - 120 { break }
+                if z != lastZoom { lastZoom = z; sameSince = Date() } else if Date().timeIntervalSince(sameSince) > 1.2 { break }
+            }
+            camera.stopAll()
+            let run = samples.value.filter { $0.t >= sent.addingTimeInterval(1.0) }
+            report.zoomFalloff = Self.falloff(run.map { (t: $0.t.timeIntervalSince(sent), zoom: Double($0.pose.zoom)) })
+            await waitUntilStill(timeout: 2)
+            tick("Zoom toward telephoto")
+        }
         camera.stopAll()
         await camera.rush(to: start)
         progress(1, Task.isCancelled ? "Stopped" : "Done")
         return Task.isCancelled ? nil : report
+    }
+
+    /// Zoom speed around each SpeedMap.zoomPositions anchor, as a share of the speed around 8192, from readings
+    /// taken while the zoom ran at one steady step. Anchors below 8192 are 1; ones the run didn't reach keep the
+    /// last measured share.
+    static func falloff(_ run: [(t: Double, zoom: Double)]) -> [Double]? {
+        func speed(around z: Double) -> Double? {
+            let near = run.filter { abs($0.zoom - z) <= 1100 && $0.zoom < 16384 - 40 }
+            guard near.count >= 3, let a = near.first, let b = near.last, b.t - a.t >= 0.25 else { return nil }
+            let mt = near.map(\.t).reduce(0, +) / Double(near.count), mz = near.map(\.zoom).reduce(0, +) / Double(near.count)
+            var num = 0.0, den = 0.0
+            for p in near { num += (p.t - mt) * (p.zoom - mz); den += (p.t - mt) * (p.t - mt) }
+            return den > 0 && num > 0 ? num / den : nil
+        }
+        guard let reference = speed(around: 8192) ?? speed(around: 10240), reference > 0 else { return nil }
+        var out: [Double] = []
+        for z in SpeedMap.zoomPositions {
+            if z < 8192 { out.append(1); continue }
+            if let v = speed(around: z) { out.append(min(max(v / reference, 0.08), 1.2)) } else { out.append(out.last ?? 1) }
+        }
+        // The share can only fall toward telephoto; a reading hiccup must not make it rise again.
+        for i in 1..<out.count where out[i] > out[i - 1] && SpeedMap.zoomPositions[i] > 8192 { out[i] = out[i - 1] }
+        return out
     }
 
     /// Drives one axis at one step, then stops, and works out what happened from the readings.
