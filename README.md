@@ -21,6 +21,7 @@ Early starter. It compiles and its unit tests run on GitHub Actions (macOS). **I
 | Stream Deck / script trigger (`http://127.0.0.1:7350/scene/<name>`) | written |
 | Stream Deck plugin: scene/preset/move keys with dropdowns and live state, Stream Deck + dials | written, plugin unit-tested, needs a try on the real Stream Deck |
 | Ecamm scene switch (AppleScript) | written, AppleScript wording to verify |
+| Follow Ecamm: a scene picked in Ecamm itself runs its move (Ecamm Remote API) | written, needs a try with Ecamm |
 | Focus modes (manual / smooth auto / one-push) | written |
 | Update notice with a link to GitHub releases | written |
 | Recording | not started |
@@ -74,6 +75,16 @@ Either way, also:
 3. In PTZ Flow, give each move the matching Ecamm scene name, spelled exactly as it is in Ecamm.
 
 **Without the plugin**, any tool that can open a URL works. For example, install **Web Requests** (by Adrian Mullings) from the Stream Deck Marketplace, drag its **HTTP** action onto a key, and set it to `GET http://127.0.0.1:7350/scene/Sermon` (write spaces as `%20`). Remove the old Ecamm scene action from those keys; PTZ Flow switches the Ecamm scene itself.
+
+### Changing scenes in Ecamm (Ecamm → PTZ Flow → camera)
+
+Scenes picked in Ecamm itself also move the camera: clicking a scene in Ecamm, Ecamm's own Stream Deck keys, next/previous scene. PTZ Flow runs the move whose Ecamm scene name matches (the list button next to a move's scene field fills it in from Ecamm). Settings › **Ecamm scenes** turns it on or off and shows whether it's connected.
+
+- The first time, Ecamm asks whether to allow **PTZ Flow**. Click **Allow** (or tick PTZ Flow later in Ecamm › Settings › Remote Control).
+- PTZ Flow finds Ecamm on the same Mac over Bonjour and asks for the live scene twice a second, so a move starts up to about half a second after the click. A PTZ Flow Stream Deck key is still instant.
+- No double moves: when a PTZ Flow Stream Deck key switches the scene, PTZ Flow already started the move, so it ignores Ecamm reporting that same scene. PTZ Flow only reads the scene from Ecamm here; it never switches it back.
+- Opening PTZ Flow (or Ecamm) doesn't move the camera: the scene that's already live is just noted.
+- As above, remove the camera-preset recall from each Ecamm scene, or the camera gets two moves at once.
 
 PTZ Flow has to be running. To check that it's listening, open `http://127.0.0.1:7350/status` in a browser on that Mac.
 

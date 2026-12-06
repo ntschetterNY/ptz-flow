@@ -238,6 +238,7 @@ struct MoveEditor: View {
 
 struct MoveSettings: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var ecamm: EcammWatcher
     @Binding var move: Move
     let presetNumber: Int?
 
@@ -298,12 +299,36 @@ struct MoveSettings: View {
                 .font(.caption)
             }
 
-            TextField("Ecamm scene that triggers it (optional)", text: Binding(
-                get: { move.ecammScene ?? "" },
-                set: { move.ecammScene = $0.isEmpty ? nil : $0 }
-            ))
+            HStack(spacing: 4) {
+                TextField("Ecamm scene that triggers it (optional)", text: Binding(
+                    get: { move.ecammScene ?? "" },
+                    set: { move.ecammScene = $0.isEmpty ? nil : $0 }
+                ))
+                .onSubmit { model.saveMoves() }
+                if !ecamm.scenes.isEmpty {
+                    Menu {
+                        ForEach(ecamm.scenes, id: \.id) { scene in
+                            Button(scene.label) {
+                                move.ecammScene = scene.name
+                                model.saveMoves()
+                            }
+                        }
+                        if move.ecammScene != nil {
+                            Divider()
+                            Button("None") {
+                                move.ecammScene = nil
+                                model.saveMoves()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Pick one of Ecamm's scenes")
+                }
+            }
             .font(.caption)
-            .onSubmit { model.saveMoves() }
 
             HStack {
                 Image(systemName: "camera.aperture").foregroundStyle(.secondary)
@@ -444,6 +469,7 @@ struct ControlColumn: View {
 
 struct SideColumn: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var ecamm: EcammWatcher
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -520,6 +546,26 @@ struct SideColumn: View {
                         .font(.caption).foregroundStyle(.secondary)
                     if let err = model.serverError {
                         Text(err).font(.caption).foregroundStyle(.red)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            GroupBox("Ecamm scenes") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Move the camera when the scene changes in Ecamm", isOn: $ecamm.enabled)
+                        .font(.caption)
+                    Text("Clicking a scene in Ecamm (or Ecamm's own Stream Deck keys) runs the move that has that scene's name, like a PTZ Flow Stream Deck key does.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(ecamm.status.text)
+                        .font(.caption2)
+                        .foregroundStyle(ecamm.status == .following ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if ecamm.status == .following, let live = ecamm.liveScene {
+                        let mapped = model.move(for: live)
+                        Text("Live: \(live.label)" + (mapped.map { " → \($0.name)" } ?? " (no move set)"))
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

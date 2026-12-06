@@ -1007,3 +1007,91 @@ final class ZoomFalloffTests: XCTestCase {
     }
 }
 
+
+final class EcammRemoteTests: XCTestCase {
+    func testScalarUnwrapsOneElementArray() {
+        XCTAssertEqual(EcammRemoteParse.scalar(Data(#"["Allowed"]"#.utf8)), "Allowed")
+        XCTAssertEqual(EcammRemoteParse.scalar(Data(#""ABC-123""#.utf8)), "ABC-123")
+        XCTAssertEqual(EcammRemoteParse.scalar(Data("Pending\n".utf8)), "Pending")
+        XCTAssertEqual(EcammRemoteParse.scalar(Data("[]".utf8)), "")
+    }
+
+    func testSceneListFlattensGroups() {
+        let json = """
+        {"items":[
+          {"UUID":"A","title":"Walk-in","CURRENT":true},
+          {"UUID":"G","title":"Service","Group":true,"Children":[
+            {"UUID":"B","title":"Sermon"},
+            {"UUID":"C","title":" Prayer "}
+          ]},
+          {"title":"no id"}
+        ]}
+        """
+        let scenes = EcammRemoteParse.scenes(Data(json.utf8))
+        XCTAssertEqual(scenes, [
+            EcammScene(id: "A", name: "Walk-in"),
+            EcammScene(id: "B", name: "Sermon", group: "Service"),
+            EcammScene(id: "C", name: "Prayer", group: "Service"),
+        ])
+        XCTAssertEqual(scenes[1].label, "Service - Sermon")
+        XCTAssertEqual(EcammRemoteParse.scenes(Data(#"[{"UUID":"X","name":"Bare"}]"#.utf8)).first?.name, "Bare")
+    }
+
+    func testSceneMatching() {
+        let s = EcammScene(id: "B", name: "Sermon", group: "Service")
+        XCTAssertTrue(s.matches("sermon"))
+        XCTAssertTrue(s.matches(" Sermon "))
+        XCTAssertTrue(s.matches("Service - Sermon"))
+        XCTAssertFalse(s.matches("Sermon Close"))
+        XCTAssertFalse(s.matches(nil))
+        XCTAssertFalse(s.matches(""))
+    }
+
+    func testFollowerIgnoresFirstSceneAndRepeats() {
+        var f = SceneFollower()
+        let a = EcammScene(id: "A", name: "Walk-in")
+        let b = EcammScene(id: "B", name: "Sermon")
+        XCTAssertEqual(f.observe(a, at: 0), .baseline)
+        XCTAssertEqual(f.observe(a, at: 1), .unchanged)
+        XCTAssertEqual(f.observe(b, at: 2), .changed)
+        XCTAssertEqual(f.observe(b, at: 3), .unchanged)
+        f.reset()
+        XCTAssertEqual(f.observe(b, at: 4), .baseline)
+    }
+
+    func testFollowerSkipsPTZFlowsOwnSwitch() {
+        var f = SceneFollower(ownSwitchWindow: 8)
+        let a = EcammScene(id: "A", name: "Walk-in")
+        let b = EcammScene(id: "B", name: "Sermon")
+        let c = EcammScene(id: "C", name: "Prayer")
+        _ = f.observe(a, at: 0)
+        // Stream Deck → /scene/Sermon: PTZ Flow switched Ecamm and started the move itself.
+        f.willSwitch(to: "sermon", at: 10)
+        XCTAssertEqual(f.observe(b, at: 10.6), .ownSwitch)
+        // Then someone clicks Prayer in Ecamm, and back to Sermon: both are real changes.
+        XCTAssertEqual(f.observe(c, at: 12), .changed)
+        XCTAssertEqual(f.observe(b, at: 13), .changed)
+    }
+
+    func testFollowerOwnSwitchExpires() {
+        var f = SceneFollower(ownSwitchWindow: 8)
+        _ = f.observe(EcammScene(id: "A", name: "Walk-in"), at: 0)
+        f.willSwitch(to: "Sermon", at: 1)
+        // Ecamm never got there (switch failed); much later someone picks Sermon in Ecamm.
+        XCTAssertEqual(f.observe(EcammScene(id: "B", name: "Sermon"), at: 30), .changed)
+    }
+
+    func testFollowerOtherSceneDuringOwnSwitchStillMoves() {
+        var f = SceneFollower()
+        _ = f.observe(EcammScene(id: "A", name: "Walk-in"), at: 0)
+        f.willSwitch(to: "Sermon", at: 1)
+        XCTAssertEqual(f.observe(EcammScene(id: "C", name: "Prayer"), at: 1.5), .changed)
+    }
+
+    func testClientURLEncodesSpacesAsPercent20() {
+        let c = EcammRemoteClient(port: 52_000, clientID: "id")
+        XCTAssertEqual(c.url("setScene", query: ["id": "A B+C"])?.absoluteString,
+                       "http://127.0.0.1:52000/setScene?id=A%20B%2BC")
+        XCTAssertEqual(c.url("getCurrentScene")?.absoluteString, "http://127.0.0.1:52000/getCurrentScene")
+    }
+}
