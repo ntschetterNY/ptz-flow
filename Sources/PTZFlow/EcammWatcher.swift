@@ -175,7 +175,13 @@ final class EcammWatcher: NSObject, ObservableObject {
     /// One look at Ecamm. Returns false when Ecamm didn't answer at all.
     private func poll(_ client: EcammRemoteClient) async -> Bool {
         if status != .following {
-            guard let answer = try? await client.connectionStatus() else { return false }
+            guard var answer = try? await client.connectionStatus() else { return false }
+            if answer.lowercased() == "not found" {
+                // Ecamm has never heard of PTZ Flow: a real request adds it to the list and shows the prompt.
+                // Only then: a client that was denied must not keep asking.
+                await client.register()
+                answer = (try? await client.connectionStatus()) ?? answer
+            }
             apply(permission: answer)
             return true
         }

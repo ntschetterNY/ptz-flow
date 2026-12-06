@@ -212,6 +212,14 @@ public struct EcammRemoteClient: Sendable {
         EcammRemoteParse.scalar(try await get("getConnectionStatus", timeout: 30))
     }
 
+    /// Makes Ecamm list PTZ Flow in Settings › Remote Control and show its "Allow?" prompt.
+    /// `getConnectionStatus` only reads Ecamm's permission list and answers "Not Found" forever for a
+    /// client Ecamm hasn't heard from; a real data request is what adds the entry. The answer itself
+    /// doesn't matter (Ecamm sends an empty `{}` or an error until approved).
+    public func register() async {
+        _ = try? await get("getInfo", timeout: 30)
+    }
+
     /// UUID of the live scene.
     public func currentSceneID() async throws -> String {
         EcammRemoteParse.scalar(try await get("getCurrentScene", timeout: 2))
