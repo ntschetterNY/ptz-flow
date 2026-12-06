@@ -591,9 +591,16 @@ public final class MoveEngine: @unchecked Sendable {
             // whole duration, an S-curve (which does most of its travel in the middle) a shorter, centred run.
             let middle = easing.value(0.75) - easing.value(0.25)
             let target = min(duration, duration * 0.5 / max(middle, 0.3))
+            // The zoom slows down toward telephoto, so a step's run time is the journey taken slice by slice at
+            // the speed for each slice's zoom position.
+            var path = 0.0
+            for q in 0..<64 {
+                let z = Double(from.zoom) + zoomJourney * (Double(q) + 0.5) / 64
+                path += abs(zoomJourney) / 64 / map.zoomFactor(atZoom: z)
+            }
             var n = 15
-            for s in 1...15 where abs(zoomJourney) / map.speed(.zoom, step: Double(s)) <= target { n = s; break }
-            let run = min(abs(zoomJourney) / map.speed(.zoom, step: Double(n)), duration)
+            for s in 1...15 where path / map.speed(.zoom, step: Double(s)) <= target { n = s; break }
+            let run = min(path / map.speed(.zoom, step: Double(n)), duration)
             zoomStart = (duration - run) / 2
             zoomEnd = zoomStart + run
             zoomStep = zoomJourney > 0 ? n : -n
@@ -606,14 +613,15 @@ public final class MoveEngine: @unchecked Sendable {
         }
 
         /// Distance the map says the commands sent so far cover on axis `a` between times x and y.
-        func commanded(_ a: SpeedMap.Axis, from x: Double, to y: Double) -> Double {
+        /// `atZoom`: the lens position to use for the speed (the latest reading's), instead of the plan's.
+        func commanded(_ a: SpeedMap.Axis, from x: Double, to y: Double, atZoom: Double? = nil) -> Double {
             guard y > x else { return 0 }
             var total = 0.0
             for (n, cmd) in trace.commands.enumerated() {
                 let start = max(cmd.t, x)
                 let end = min(n + 1 < trace.commands.count ? trace.commands[n + 1].t : y, y)
                 if end > start {
-                    total += map.speed(a, step: Double(MoveTrace.step(cmd, a)), zoom: plannedZoom((start + end) / 2 + lead)) * (end - start)
+                    total += map.speed(a, step: Double(MoveTrace.step(cmd, a)), zoom: atZoom ?? plannedZoom((start + end) / 2 + lead)) * (end - start)
                 }
             }
             return total
@@ -664,14 +672,15 @@ public final class MoveEngine: @unchecked Sendable {
                 let recent = readings.value.filter { $0.t >= max(zoomPickedAt - lead + lag, t0 - 0.9) }
                 if let first = recent.first, let last = recent.last, last.t - first.t >= 0.2 {
                     let real = Double(last.pose.zoom - first.pose.zoom) / (last.t - first.t)
-                    let mapped = map.speed(.zoom, step: Double(zoomStep))
+                    let zNow = Double(r.pose.zoom)
+                    let mapped = map.speed(.zoom, step: Double(zoomStep), zoom: Double(first.pose.zoom + last.pose.zoom) / 2)
                     if (real > 0) == (mapped > 0), abs(real) > abs(mapped) * 1.12 {
                         zoomRatio = min(abs(real / mapped), 2)
                         let tau = r.t - lag
-                        let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
+                        let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
                         let timeLeft = zoomEnd - pt0
                         if timeLeft > 0.6, (left > 0) == (zoomJourney > 0), abs(left / timeLeft) < abs(real) * 0.85 {
-                            let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio).rounded())
+                            let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio, zoom: zNow).rounded())
                             let picked = min(max(s, 1), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
                             if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
                         }
@@ -683,8 +692,11 @@ public final class MoveEngine: @unchecked Sendable {
             // late, in the right place.
             if zoomStep != 0, !zoomFinished, pt0 >= zoomStart, let r = readings.value.last {
                 let tau = r.t - lag
-                let v = abs(map.speed(.zoom, step: Double(zoomStep))) * zoomRatio
-                let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0)
+                // Speeds at the lens's current position: near telephoto the zoom runs at a fraction of its
+                // mid-range speed, and counting the mid-range speed stopped it far too early (0.11.5).
+                let zNow = Double(r.pose.zoom)
+                let v = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow)) * zoomRatio
+                let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
                 // `left` already allows for the lag; the motion test measured the zoom coasting about 0.3 s of travel
                 // after a stop, so only the part of that beyond the lag is added.
                 if (left > 0) != (zoomJourney > 0) || abs(left) <= v * (hold / 2 + max(0, 0.3 - lag)) { zoomFinished = true }

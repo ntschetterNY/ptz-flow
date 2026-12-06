@@ -241,6 +241,8 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
     private var absoluteTarget: Pose?
     private var p = (pan: 0.0, tilt: 0.0, zoom: 0.0)
     private var v = (pan: 0, tilt: 0, zoom: 0)
+    /// Zoom speed as a share of full speed at each zoom position (like the BirdDog slowing toward telephoto).
+    var zoomFalloff: ((Double) -> Double)?
     /// The camera's own speed ramp (seconds, a first-order time constant): 0 = it changes speed instantly.
     var ramp = 0.0
     private var av = (pan: 0.0, tilt: 0.0, zoom: 0.0)
@@ -269,7 +271,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         }
         let want = (Double(v.pan) * c.panUnitsPerSecondPerStep * speedScale,
                     Double(v.tilt) * c.tiltUnitsPerSecondPerStep * speedScale,
-                    Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale)
+                    Double(v.zoom) * c.zoomUnitsPerSecondPerStep * speedScale * zoomScale * (zoomFalloff?(p.zoom) ?? 1))
         if ramp > 0 {
             // Move in small steps so a long gap between reads still follows the ramp.
             var left = dt
@@ -289,7 +291,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
             p.zoom += want.2 * dt
         }
         p.tilt = max(p.tilt, tiltMin)
-        p.zoom = max(p.zoom, zoomMin)
+        p.zoom = min(max(p.zoom, zoomMin), zoomMax)
     }
 
     func readPose() async -> Pose? {
@@ -331,6 +333,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
     /// Mechanical limits, like the real camera's end stops.
     var tiltMin = -1_000_000.0
     var zoomMin = 0.0
+    var zoomMax = 1_000_000.0
 }
 
 final class CoordinationTests: XCTestCase {
@@ -759,6 +762,7 @@ final class SteadyMotionTests: XCTestCase {
         probe.zoomSteps = [2, 4]
         probe.minHold = 0.4
         probe.maxHold = 0.6
+        probe.measureZoomFalloff = false
         guard let report = await probe.run() else { return XCTFail("no report") }
         let pan32 = report.levels(.pan).first { $0.step == 32 }
         XCTAssertNotNil(pan32)
@@ -815,7 +819,7 @@ final class SecondMotionTestTests: XCTestCase {
         XCTAssertEqual(map.speed(.pan, step: 32, zoom: 11000), map.speed(.pan, step: 32) * 0.47, accuracy: 0.01)
         // Zoomed in, the same speed needs a higher step; zoom itself is unaffected.
         XCTAssertGreaterThan(map.step(.pan, for: 100, zoom: 11000), map.step(.pan, for: 100, zoom: 1500) * 1.8)
-        XCTAssertEqual(map.step(.zoom, for: 1000, zoom: 11000), map.step(.zoom, for: 1000), accuracy: 0.001)
+        XCTAssertEqual(map.step(.zoom, for: 1000, zoom: 8000), map.step(.zoom, for: 1000), accuracy: 0.001)
         // Old saved maps (no zoomSlowdown) still load.
         let old = try? JSONDecoder().decode(SpeedMap.self, from: JSONEncoder().encode(SpeedMap()))
         XCTAssertNotNil(old)
@@ -920,3 +924,58 @@ final class CameraLagTests: XCTestCase {
         }
     }
 }
+
+final class ZoomFalloffTests: XCTestCase {
+    func testFalloffSlowsTheZoomNearTele() {
+        var map = SpeedMap()
+        XCTAssertEqual(map.zoomFactor(atZoom: 4000), 1, accuracy: 0.001)
+        XCTAssertEqual(map.zoomFactor(atZoom: 16384), 0.28, accuracy: 0.001)
+        XCTAssertEqual(map.speed(.zoom, step: 13, zoom: 16384), map.speed(.zoom, step: 13) * 0.28, accuracy: 0.01)
+        // Near tele the same speed needs a higher step.
+        XCTAssertGreaterThan(map.step(.zoom, for: 1000, zoom: 15000), map.step(.zoom, for: 1000, zoom: 6000))
+        map.learnZoomFalloff(at: 16384, ratio: 0.5)
+        XCTAssertLessThan(map.zoomFactor(atZoom: 16384), 0.28)
+        // Saved maps from before 0.11.6 still load.
+        let old = try? JSONDecoder().decode(SpeedMap.self, from: JSONEncoder().encode(SpeedMap()))
+        XCTAssertNotNil(old)
+    }
+
+    /// Nathan's "Pulpit close" (2026-12-06): zoom 9258 to 16384 in 4.5 s. Counting the mid-range zoom speed,
+    /// 0.11.5 stopped the zoom 820 short. With the falloff it runs until it's close.
+    func testZoomToTeleFinishesCloseWithTheFalloff() async {
+        let cam = SimulatedCamera()
+        cam.ramp = 0.25
+        cam.zoomMax = 16384
+        let map = SpeedMap()
+        cam.zoomFalloff = { map.zoomFactor(atZoom: $0) }
+        var c = MotionCalibration()
+        c.latency = 0.3
+        let engine = MoveEngine(camera: cam, calibration: c)
+        _ = await engine.perform(Move(id: "a", name: "a", end: Pose(pan: 0, tilt: 0, zoom: 9258), duration: 3, easing: .swift))
+        let outcome = await engine.perform(Move(id: "p", name: "p", end: Pose(pan: 0, tilt: -225, zoom: 16384), duration: 4.5, easing: .swift))
+        XCTAssertEqual(outcome, .arrived)
+        guard let trace = engine.lastTrace, let end = trace.samples.last else { return XCTFail("no trace") }
+        XCTAssertLessThan(abs(end.pose.zoom - 16384), 400, "glide ended at zoom \(end.pose.zoom)")
+        // The verdict is about the tilt (zoom runs at one steady speed by design).
+        XCTAssertEqual(trace.analysisAxis, .tilt)
+    }
+
+    func testProbeMeasuresTheFalloff() {
+        // Readings every 0.1 s from a zoom at 2000 u/s that slows linearly above 10240 to 30% at 16384.
+        var run: [(t: Double, zoom: Double)] = []
+        var z = 7000.0, t = 0.0
+        while z < 16384 {
+            run.append((t, z))
+            let f = z <= 10240 ? 1 : 1 - 0.7 * (z - 10240) / 6144
+            z += 2000 * f * 0.1
+            t += 0.1
+            if t > 30 { break }
+        }
+        guard let f = MotionProbe.falloff(run) else { return XCTFail("no falloff") }
+        XCTAssertEqual(f.count, SpeedMap.zoomPositions.count)
+        XCTAssertEqual(f[4], 1, accuracy: 0.05)
+        XCTAssertEqual(f[7], 1 - 0.7 * (14336 - 10240) / 6144, accuracy: 0.12)
+        XCTAssertLessThan(f[8], 0.55)
+    }
+}
+
