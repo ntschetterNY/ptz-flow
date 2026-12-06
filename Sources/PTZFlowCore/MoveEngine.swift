@@ -687,14 +687,13 @@ public final class MoveEngine: @unchecked Sendable {
                     let zNow = Double(r.pose.zoom)
                     let mapped = map.speed(.zoom, step: Double(zoomStep), zoom: Double(first.pose.zoom + last.pose.zoom) / 2)
                     if (real > 0) == (mapped > 0), abs(real) > abs(mapped) * 1.12 {
-                        zoomRatio = min(abs(real / mapped), 1.5)
+                        zoomRatio = min(abs(real / mapped), 2)
                         let tau = r.t - lag
                         let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
                         let timeLeft = zoomEnd - pt0
                         if timeLeft > 0.6, (left > 0) == (zoomJourney > 0), abs(left / timeLeft) < abs(real) * 0.85 {
                             let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio, zoom: zNow).rounded())
-                            // A few steps at a time: a big drop shows as the zoom suddenly crawling.
-                            let picked = min(max(s, 1, abs(zoomStep) - 4), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
+                            let picked = min(max(s, 1), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
                             if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
                         }
                     }
