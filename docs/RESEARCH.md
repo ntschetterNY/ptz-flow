@@ -32,7 +32,7 @@ Tags: **Known** = documented by the vendor. **Guess** = reasoned but not yet tes
 
 **Recommended order:** Stream Deck key → `GET http://127.0.0.1:7350/scene/Sermon` → PTZ Flow switches Ecamm (AppleScript) **and** starts the move at the same moment. No polling delay, and Ecamm no longer moves the camera itself. **To do:** remove the camera-preset recall from each Ecamm scene, so the camera isn't moved twice.
 
-**Fallback (Guess):** PTZ Flow could also watch Ecamm's API every 2 s, to catch scene changes made by clicking in Ecamm.
+**Also built (0.12.0):** PTZ Flow follows Ecamm's API to catch scene changes made in Ecamm itself. **Known:** the 2-second limit is Ecamm's guidance for `getInfo` only; `getCurrentScene` (the live scene's UUID) carries none, and Companion polls it every 50 ms while confirming a switch. PTZ Flow polls it every 0.5 s and reads `getSceneList` for names. Its own Stream Deck switches are ignored for 8 s so the move isn't run twice. ([Companion's Remote API notes][remoteapi])
 
 ## 5. AI tracking (later phase)
 
@@ -58,5 +58,6 @@ Tags: **Known** = documented by the vendor. **Guess** = reasoned but not yet tes
 [ndi]: https://docs.ndi.video/all/developing-with-ndi/ndi-metadata/ptz-and-control-messages
 [ecamm]: https://support.ecamm.com/en/articles/17683976-automating-ecamm
 [bitfocus]: https://bitfocus.io/connections/ecamm-live
+[remoteapi]: https://github.com/bitfocus/companion-module-ecamm-live/blob/main/docs/ecamm-live-remote-api-v4.4.md
 [webreq]: https://marketplace.elgato.com/product/web-requests-d7d46868-f9c8-4fa5-b775-ab3b9a7c8add
 [elgato]: https://docs.elgato.com/streamdeck/sdk/guides/system

@@ -16,6 +16,7 @@ struct PTZFlowApp: App {
             ContentView()
                 .environmentObject(model)
                 .environmentObject(model.autoUpdater)
+                .environmentObject(model.ecamm)
                 .frame(minWidth: 1000, minHeight: 640)
                 .preferredColorScheme(.dark)
         }

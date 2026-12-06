@@ -22,7 +22,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var runningMoveID: String?
     /// The last move started (stays set after it arrives), so a Stream Deck key can stay lit.
     @Published private(set) var lastMoveID: String?
-    /// The last Ecamm scene PTZ Flow switched to.
+    /// The scene that's live in Ecamm: the last one PTZ Flow switched to, or the one Ecamm reports.
     @Published private(set) var activeScene: String?
     /// Scenes PTZ Flow has switched to before, offered in the Stream Deck plugin's dropdowns.
     private var knownScenes: [String] = UserDefaults.standard.stringArray(forKey: "knownScenes") ?? []
@@ -67,6 +67,8 @@ final class AppModel: ObservableObject {
     private var server: ControlServer?
     private var updateTimer: Timer?
     let autoUpdater = AutoUpdater()
+    /// Sees scene changes made in Ecamm itself and runs the mapped move.
+    let ecamm = EcammWatcher()
 
     init() {
         moves = store.load()
@@ -79,6 +81,8 @@ final class AppModel: ObservableObject {
         video.findAndConnect(cameraHost: cameraHost)
         loadThumbnails()
         startServer()
+        ecamm.onScene = { [weak self] scene, decision in self?.ecammWentTo(scene, decision) }
+        ecamm.start()
         if !cameraHost.isEmpty { connect() }
         Task { await checkForUpdates() }
         // Opening the app is a safe moment to update (nothing is on air yet).
@@ -755,6 +759,8 @@ final class AppModel: ObservableObject {
 
     /// Switch Ecamm to `scene` and run the move mapped to it, at the same time.
     func trigger(scene: String) {
+        // Ecamm will report this switch a moment later; the move is starting here, so don't start it twice.
+        ecamm.willSwitch(to: scene)
         if let err = EcammBridge.switchScene(named: scene) {
             addLog("Ecamm didn't switch to “\(scene)”: \(err)")
         } else {
@@ -768,6 +774,24 @@ final class AppModel: ObservableObject {
         if let move = moves.first(where: { $0.ecammScene?.caseInsensitiveCompare(scene) == .orderedSame }) {
             run(moveID: move.id)
         }
+    }
+
+    /// The move mapped to an Ecamm scene, if any.
+    func move(for scene: EcammScene) -> Move? {
+        moves.first { scene.matches($0.ecammScene) }
+    }
+
+    /// Ecamm reported a scene. Only a change made in Ecamm itself (not PTZ Flow's own switch, and not the
+    /// scene that was already live when PTZ Flow or Ecamm opened) moves the camera.
+    private func ecammWentTo(_ scene: EcammScene, _ decision: SceneFollower.Decision) {
+        activeScene = scene.name
+        guard decision == .changed else { return }
+        guard let move = move(for: scene) else {
+            addLog("Ecamm scene → \(scene.name) (no move set for it)")
+            return
+        }
+        addLog("Ecamm scene → \(scene.name), running “\(move.name)”")
+        run(moveID: move.id)
     }
 
     private func startServer() {
@@ -838,7 +862,7 @@ final class AppModel: ObservableObject {
             version: AppVersion.running, connected: connected, running: runningMoveID, progress: progress,
             lastMove: lastMoveID, scene: activeScene, tracking: trackingEnabled, power: powerStatus,
             focusMode: focusMode.rawValue,
-            scenes: RemoteState.sceneNames(moves, extra: knownScenes),
+            scenes: RemoteState.sceneNames(moves, extra: knownScenes + ecamm.scenes.map(\.name)),
             moves: RemoteState.moveInfos(moves) { thumbnails[$0] != nil })
     }
 
