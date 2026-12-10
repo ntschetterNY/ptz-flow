@@ -635,7 +635,7 @@ public final class MoveEngine: @unchecked Sendable {
         let firstZoomAt = 0.0
         let zoomOut = journey[2] < 0
         let leadIn = map.zoomStopLead ?? SpeedMap.defaultZoomStopLead
-        let zoomStopLead = min(max(zoomOut ? (map.zoomStopLeadOut ?? leadIn) : leadIn, 0), 0.6)
+        let zoomStopLead = min(max(zoomOut ? (map.zoomStopLeadOut ?? max(leadIn, SpeedMap.defaultZoomStopLeadOut)) : leadIn, 0), 0.6)
         var zoomStopSpeed: Double? = nil
         /// The zoom's real speed (units/s, unsigned) from the last ~0.6 s of readings, once it's past its ramp.
         /// The map can be well off for the zoom (its speed changes a lot across the range), so this is what
