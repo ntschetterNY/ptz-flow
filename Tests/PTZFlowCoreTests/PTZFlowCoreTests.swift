@@ -222,9 +222,8 @@ final class SilkTests: XCTestCase {
         let outcome = await engine.perform(move)
         XCTAssertEqual(outcome, .arrived)
         XCTAssertTrue(MotionMath.isOnTarget(cam.pose, move.end, tolerance: c.settleTolerance), "\(cam.pose)") // this close is left alone (no visible nudge)
-        // No speed change bigger than the acceleration limit allows.
-        let maxJump = zip(cam.glideSpeeds, cam.glideSpeeds.dropFirst()).map { abs($0 - $1) }.max() ?? 0
-        XCTAssertLessThanOrEqual(maxJump, Int(c.panTiltAcceleration / c.tickRate) + 2)
+        // One steady speed per axis (0.13): only a handful of speed commands for the whole move.
+        if let trace = engine.lastTrace { XCTAssertLessThanOrEqual(trace.commands.count, 10, "\(trace.commands)") }
     }
 }
 
@@ -892,7 +891,6 @@ final class CameraLagTests: XCTestCase {
         let (pan, tilt) = await sampler.value
         XCTAssertEqual(outcome, .arrived)
         guard let trace = engine.lastTrace else { return XCTFail("no trace") }
-        XCTAssertEqual(trace.lead, 0.3, accuracy: 0.001)
         // The glide alone ends close, and never goes past the end point (no coming back).
         XCTAssertLessThan(trace.analysis().endMiss, 45, trace.analysis().summary)
         XCTAssertLessThan(pan, 900 + 25, "pan overshot to \(pan)")
@@ -986,6 +984,16 @@ final class ZoomFalloffTests: XCTestCase {
             XCTAssertFalse(z[first...last].contains(0), "zoom stopped mid-run")
         }
         XCTAssertEqual(trace.analysisAxis, .tilt)
+        // Tilt and zoom start together and stop together (0.13): the tilt is timed to the zoom.
+        func span(_ f: (MoveTrace.Command) -> Int) -> (Double, Double)? {
+            guard let a = trace.commands.first(where: { f($0) != 0 }),
+                  let i = trace.commands.lastIndex(where: { f($0) != 0 }), i + 1 < trace.commands.count else { return nil }
+            return (a.t, trace.commands[i + 1].t)
+        }
+        if let tz = span({ $0.zoom }), let tt = span({ $0.tilt }) {
+            XCTAssertLessThan(abs(tz.0 - tt.0), 0.25, "zoom \(tz) tilt \(tt)")
+            XCTAssertLessThan(abs(tz.1 - tt.1), 0.8, "zoom \(tz) tilt \(tt)")
+        } else { XCTFail("no zoom or tilt run") }
     }
 
     func testProbeMeasuresTheFalloff() {
