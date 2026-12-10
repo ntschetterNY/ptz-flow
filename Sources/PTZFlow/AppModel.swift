@@ -19,6 +19,8 @@ final class AppModel: ObservableObject {
     @Published var cameraHost: String = UserDefaults.standard.string(forKey: "cameraHost") ?? ""
     @Published private(set) var connected = false
     @Published var moves: [Move]
+    /// Which shot each Ecamm scene uses (several scenes can share a shot). Saved in UserDefaults "sceneMap".
+    @Published private(set) var sceneMap = SceneMap()
     @Published private(set) var runningMoveID: String?
     /// The last move started (stays set after it arrives), so a Stream Deck key can stay lit.
     @Published private(set) var lastMoveID: String?
@@ -80,6 +82,7 @@ final class AppModel: ObservableObject {
 
     init() {
         moves = store.load()
+        loadSceneMap()
         let settings = UserDefaults.standard.data(forKey: "trackingSettings")
             .flatMap { try? JSONDecoder().decode(TrackingSettings.self, from: $0) } ?? TrackingSettings()
         trackingSettings = settings
@@ -90,6 +93,10 @@ final class AppModel: ObservableObject {
         loadThumbnails()
         startServer()
         ecamm.onScene = { [weak self] scene, decision in self?.ecammWentTo(scene, decision) }
+        ecamm.onScenes = { [weak self] scenes in
+            guard let self else { return }
+            if self.sceneMap.refresh(from: scenes) { self.saveSceneMap() }
+        }
         ecamm.start()
         if !cameraHost.isEmpty { connect() }
         Task { await checkForUpdates() }
@@ -553,6 +560,8 @@ final class AppModel: ObservableObject {
 
     func deleteMove(_ moveID: String) {
         moves.removeAll { $0.id == moveID }
+        sceneMap.removeMove(moveID)
+        saveSceneMap()
         thumbnails[moveID] = nil
         thumbnailStore.delete(for: moveID)
         if selectedMoveID == moveID { selectedMoveID = moves.first?.id }
@@ -819,14 +828,51 @@ final class AppModel: ObservableObject {
                 UserDefaults.standard.set(knownScenes, forKey: "knownScenes")
             }
         }
-        if let move = moves.first(where: { $0.ecammScene?.caseInsensitiveCompare(scene) == .orderedSame }) {
-            run(moveID: move.id)
+        if let id = sceneMap.moveID(forScene: scene) {
+            run(moveID: id)
         }
     }
 
-    /// The move mapped to an Ecamm scene, if any.
+    /// The shot an Ecamm scene uses, if any.
     func move(for scene: EcammScene) -> Move? {
-        moves.first { scene.matches($0.ecammScene) }
+        sceneMap.moveID(for: scene).flatMap { id in moves.first { $0.id == id } }
+    }
+
+    /// Points an Ecamm scene at a shot (nil: the scene doesn't move the camera).
+    func setShot(_ moveID: String?, for scene: EcammScene) {
+        sceneMap.set(moveID, for: scene)
+        saveSceneMap()
+    }
+
+    /// Same, for a scene PTZ Flow knows only by name (Ecamm isn't connected right now).
+    func setShot(_ moveID: String?, forSceneNamed name: String) {
+        sceneMap.set(moveID, scene: name)
+        saveSceneMap()
+    }
+
+    /// The Ecamm scenes that use a shot.
+    func scenes(using moveID: String) -> [String] {
+        sceneMap.scenes(using: moveID)
+    }
+
+    /// Loads the scene map. The first time, it's built from the scene name each move used to carry (before
+    /// 0.15.0 a move named its one scene); those names are then cleared so there's a single place to edit.
+    private func loadSceneMap() {
+        if let data = UserDefaults.standard.data(forKey: "sceneMap"),
+           let map = try? JSONDecoder().decode(SceneMap.self, from: data) {
+            sceneMap = map
+            return
+        }
+        sceneMap = SceneMap.migrating(from: moves)
+        saveSceneMap()
+        if moves.contains(where: { $0.ecammScene != nil }) {
+            for i in moves.indices { moves[i].ecammScene = nil }
+            saveMoves()
+        }
+    }
+
+    private func saveSceneMap() {
+        if let data = try? JSONEncoder().encode(sceneMap) { UserDefaults.standard.set(data, forKey: "sceneMap") }
     }
 
     /// Ecamm reported a scene. Only a change made in Ecamm itself (not PTZ Flow's own switch, and not the
@@ -922,8 +968,9 @@ final class AppModel: ObservableObject {
             version: AppVersion.running, connected: connected, running: runningMoveID, progress: progress,
             lastMove: lastMoveID, scene: activeScene, tracking: trackingEnabled, power: powerStatus,
             focusMode: focusMode.rawValue,
-            scenes: RemoteState.sceneNames(moves, extra: knownScenes + ecamm.scenes.map(\.name)),
-            moves: RemoteState.moveInfos(moves) { thumbnails[$0] != nil })
+            scenes: RemoteState.sceneNames([], extra: ecamm.scenes.map(\.name) + sceneMap.links.map(\.scene) + knownScenes),
+            moves: RemoteState.moveInfos(moves, scene: { self.sceneMap.scenes(using: $0).first }) { thumbnails[$0] != nil },
+            sceneShots: Dictionary(sceneMap.links.map { ($0.scene, $0.moveID) }, uniquingKeysWith: { first, _ in first }))
     }
 
     private var remoteJogTimeout: Task<Void, Never>?

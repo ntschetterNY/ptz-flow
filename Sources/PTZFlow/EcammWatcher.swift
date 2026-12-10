@@ -45,6 +45,9 @@ final class EcammWatcher: NSObject, ObservableObject {
     /// Called for each scene Ecamm goes to, with whether it should move the camera.
     var onScene: (@MainActor (EcammScene, SceneFollower.Decision) -> Void)?
 
+    /// Called whenever Ecamm's scene list is read, so the scene map can follow renamed scenes.
+    var onScenes: (@MainActor ([EcammScene]) -> Void)?
+
     static let pollInterval: TimeInterval = 0.5
 
     private var follower = SceneFollower()
@@ -210,7 +213,10 @@ final class EcammWatcher: NSObject, ObservableObject {
         // Ecamm asks callers not to fetch lists more than every 2 seconds.
         guard now - scenesFetched >= 2 else { return }
         scenesFetched = now
-        if let list = try? await client.scenes(), !list.isEmpty { scenes = list }
+        if let list = try? await client.scenes(), !list.isEmpty {
+            scenes = list
+            onScenes?(list)
+        }
     }
 }
 

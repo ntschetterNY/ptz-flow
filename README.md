@@ -72,13 +72,13 @@ Either way, also:
 
 1. In Ecamm, remove the camera-preset recall from each scene, so the camera isn't moved twice.
 2. Turn on AppleScript in Ecamm › Preferences › Remote Control. The first time PTZ Flow switches a scene, macOS asks "PTZ Flow wants to control Ecamm Live". Click **Allow**.
-3. In PTZ Flow, give each move the matching Ecamm scene name, spelled exactly as it is in Ecamm.
+3. In PTZ Flow, Settings › Ecamm scenes, pick the shot for each Ecamm scene.
 
 **Without the plugin**, any tool that can open a URL works. For example, install **Web Requests** (by Adrian Mullings) from the Stream Deck Marketplace, drag its **HTTP** action onto a key, and set it to `GET http://127.0.0.1:7350/scene/Sermon` (write spaces as `%20`). Remove the old Ecamm scene action from those keys; PTZ Flow switches the Ecamm scene itself.
 
 ### Changing scenes in Ecamm (Ecamm → PTZ Flow → camera)
 
-Scenes picked in Ecamm itself also move the camera: clicking a scene in Ecamm, Ecamm's own Stream Deck keys, next/previous scene. PTZ Flow runs the move whose Ecamm scene name matches (the list button next to a move's scene field fills it in from Ecamm). Settings › **Ecamm scenes** turns it on or off and shows whether it's connected.
+Scenes picked in Ecamm itself also move the camera: clicking a scene in Ecamm, Ecamm's own Stream Deck keys, next/previous scene. Settings › **Ecamm scenes** lists every Ecamm scene with a picker for the PTZ Flow shot it uses; several scenes can share one shot (say three Sermon scenes all on Pulpit close). The same list drives `/scene/<name>` Stream Deck keys. It also has the on/off switch and shows whether PTZ Flow is connected. (Before 0.15.0 each move named one scene; those names are moved into this list on the first launch.)
 
 - The first time, Ecamm asks whether to allow **PTZ Flow**. Click **Allow** (or tick PTZ Flow later in Ecamm › Settings › Remote Control).
 - PTZ Flow finds Ecamm on the same Mac over Bonjour and asks for the live scene twice a second, so a move starts up to about half a second after the click. A PTZ Flow Stream Deck key is still instant.

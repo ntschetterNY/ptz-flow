@@ -51,3 +51,14 @@ test("commands, state polling and thumbnails", async (t) => {
 	}
 	assert.equal(await send("stop"), false, "PTZ Flow gone: commands report failure instead of throwing");
 });
+
+test("scene keys find their shot through the scene map, several scenes per shot", async () => {
+	const { shotForScene } = await import("../src/ptzflow.ts");
+	const moves = [{ id: "a", name: "Pulpit", scene: "Sermon", preset: 1, hasThumbnail: false }, { id: "b", name: "Wide", preset: 2, hasThumbnail: false }];
+	const state = { moves, sceneShots: { Sermon: "a", "Sermon + notes": "a", Walkin: "b" } };
+	assert.equal(shotForScene(state, "sermon + NOTES")?.id, "a");
+	assert.equal(shotForScene(state, "Walkin")?.id, "b");
+	assert.equal(shotForScene(state, "Other"), undefined);
+	// Older PTZ Flow without a scene map: the move that names the scene.
+	assert.equal(shotForScene({ moves }, "Sermon")?.id, "a");
+});
