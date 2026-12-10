@@ -524,36 +524,67 @@ public final class MoveEngine: @unchecked Sendable {
         return nil
     }
 
-    /// The steady glide (0.11).
+    /// The steady glide (0.13).
     ///
-    /// Earlier versions streamed a new speed 20 times a second and kept correcting it from position readings.
-    /// Every correction is itself a speed change, and with the camera's own lag those corrections chased each
-    /// other, so the shot surged and stalled. This one works the other way round:
+    /// Earlier versions shaped every axis along an easing curve and kept correcting it. Pan and tilt have 255
+    /// fine speeds but the zoom only 15 coarse ones, so the zoom ran its own way and the two never lined up:
+    /// the shot turned, then zoomed, then the pan hurried to catch up, and the finish was a string of small
+    /// per-axis fixes. This one is deliberately plain:
     ///
-    /// 1. Plan: each axis follows the easing curve. Every `holdTime` (0.1 s) the average speed the plan needs
-    ///    for that slice is turned into a step through the SpeedMap (measured by the motion test, refined by
-    ///    every move).
-    /// 2. Few, calm commands: a step only changes when the plan really needs a different one, never flips back
-    ///    and forth, and is never dithered.
-    /// 3. Self-healing, gently: about twice a second through the middle of the move, it works out how fast the
-    ///    camera has really been going compared with what the map promised, and rescales the rest of the
-    ///    journey so it still ends on the point. The rescale itself changes slowly.
-    /// 4. After the move, the recorded readings refine the SpeedMap, so the next move needs less rescaling.
-    func glide(from: Pose, to: Pose, duration: Double, easing: Easing, progress: @Sendable (Double) -> Void) async {
+    /// 1. The zoom (the coarse axis) picks the one steady speed that comes closest to the move's time, and its
+    ///    run time becomes the move's length.
+    /// 2. Pan and tilt each get the one steady speed that covers their distance in that same time, so all
+    ///    three start together and arrive together. The camera's own ramp (about 0.7 s) softens the start and
+    ///    the stop; there is no easing curve on top.
+    /// 3. While moving, pan and tilt are gently re-timed (at most twice a second, by at most a quarter) to
+    ///    keep pace with where the zoom really is. The zoom itself never changes speed.
+    /// 4. Each axis stops when what's left is about what it covers while it slows down.
+    /// 5. After the move, the recorded readings refine the SpeedMap.
+    ///
+    /// `easing` is kept for older saved moves but no longer shapes the motion.
+    func glide(from: Pose, to: Pose, duration: Double, easing _: Easing, progress: @Sendable (Double) -> Void) async {
         let c = calibration
         let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
         let hold = min(max(c.holdTime, 0.04), 0.5)
         let map = speedMap
         var learner = CalibrationLearner(start: from)
-        var trace = MoveTrace(from: from, to: to, duration: duration, easing: easing, lag: lag)
-        // The camera follows a speed command late: the network, then its own ramp (the motion test measured
-        // 0.6-0.7 s to reach a new speed). Without allowing for that, the camera ran a third of a second behind
-        // the plan the whole move, the mid-move check read that as "too slow" and sped it up, and it then hit
-        // the end at full speed, overshot and had to come back. So every command is sent `lead` seconds early:
-        // the camera's position then follows the plan itself, and the commands finish early enough for the
-        // camera's own slow-down to land on the end point.
-        let lead = min(lag, duration * 0.25)
-        trace.lead = lead
+        let axes = SpeedMap.Axis.allCases
+        let journey = axes.map { MoveTrace.coord(to, $0) - MoveTrace.coord(from, $0) }
+        let minJourney: [Double] = [6, 6, 120]
+        var active = axes.indices.map { abs(journey[$0]) >= minJourney[$0] }
+        // What an axis still covers after it is told to stop, beyond the lag already counted in flight (the
+        // motion test measured about 0.3 s of travel after a stop, network included; tuned in 0.11.5).
+        let coast = max(0, 0.3 - lag)
+
+        // 1. The zoom's steady step and the move's real length.
+        var zoomStep = 0
+        var length = max(duration, 0.5)
+        if active[2] {
+            func runTime(_ s: Int) -> Double {
+                var total = 0.0
+                for q in 0..<64 {
+                    let z = Double(from.zoom) + journey[2] * (Double(q) + 0.5) / 64
+                    total += abs(journey[2]) / 64 / max(abs(map.speed(.zoom, step: Double(s), zoom: z)), 1)
+                }
+                return total
+            }
+            // The slowest step that still finishes within the move's time (the fastest if none does).
+            var n = 15
+            for s in 1...15 where runTime(s) <= length { n = s; break }
+            length = max(runTime(n), 0.5)
+            zoomStep = journey[2] > 0 ? n : -n
+        }
+        var trace = MoveTrace(from: from, to: to, duration: length, easing: .linear, lag: lag)
+        trace.lead = 0
+
+        /// Where the zoom is planned to be at time t (pan and tilt need it if the camera slows them zoomed in).
+        func plannedZoom(_ t: Double) -> Double {
+            Double(from.zoom) + (active[2] ? journey[2] * min(max(t / length, 0), 1) : 0)
+        }
+        // 2. Pan and tilt: the speed that covers each journey in the same time.
+        var wanted = [0.0, 0.0]
+        for i in 0..<2 where active[i] { wanted[i] = journey[i] / length }
+
         let started = Date()
         let readings = Locked<[MoveTrace.Sample]>([])
         let reader = Task { [camera] in
@@ -568,168 +599,79 @@ public final class MoveEngine: @unchecked Sendable {
         }
         defer { reader.cancel() }
 
-        let axes = SpeedMap.Axis.allCases
-        let journey = axes.map { trace.journey($0) }
-        let minJourney: [Double] = [24, 24, 200]
         var steppers = [SteadyStepper(limit: 255, minMoving: c.minPanTiltStep), SteadyStepper(limit: 255, minMoving: c.minPanTiltStep)]
-        var scale = [1.0, 1.0, 1.0]
-        var scaleTarget = [1.0, 1.0, 1.0]
-        var lastCheck = -1.0
+        var scale = [1.0, 1.0]
+        var lastRetime = -1.0
+        var steps = [0, 0, 0]
+        var lastSent: [Int]? = nil
 
-        // Zoom has only 15 speeds, each 5–30% apart, and even the slowest is brisk, so easing through them shows
-        // as surges. Instead the zoom runs at ONE steady step, centred in the move so it keeps pace with pan and
-        // tilt, and the camera's own ramp (most of a second) softens its start and stop. It is stopped from the
-        // position readings. Its step is only ever changed to a SLOWER one (see below).
-        let zoomJourney = journey[2]
-        var zoomStep = 0
-        var zoomRatio = 1.0
-        var zoomPickedAt = 0.0
-        var zoomStart = 0.0, zoomEnd = 0.0
-        var zoomFinished = abs(zoomJourney) < minJourney[2]
-        if !zoomFinished, duration > 0 {
-            // Run time that keeps pace with the curve through its middle half: a straight-line move gets the
-            // whole duration, an S-curve (which does most of its travel in the middle) a shorter, centred run.
-            let middle = easing.value(0.75) - easing.value(0.25)
-            let target = min(duration, duration * 0.5 / max(middle, 0.3))
-            // The zoom's top speed drops toward telephoto, so a step's run time is the journey taken slice by
-            // slice at the speed that step really gets at each slice's zoom position.
-            func runTime(_ s: Int) -> Double {
-                var total = 0.0
-                for q in 0..<64 {
-                    let z = Double(from.zoom) + zoomJourney * (Double(q) + 0.5) / 64
-                    total += abs(zoomJourney) / 64 / max(abs(map.speed(.zoom, step: Double(s), zoom: z)), 1)
-                }
-                return total
-            }
-            // If even the fastest step can't keep pace through the middle half (a long zoom into telephoto),
-            // spread the zoom over the whole move instead, at a calmer step, rather than surge mid-range.
-            let goal = runTime(15) <= target ? target : max(duration, runTime(15) * 1.05)
-            var n = 15
-            for s in 1...15 where runTime(s) <= goal { n = s; break }
-            let run = runTime(n)
-            zoomStart = max((duration - run) / 2, 0)
-            zoomEnd = zoomStart + run
-            zoomStep = zoomJourney > 0 ? n : -n
-            zoomPickedAt = zoomStart
-        }
-        /// Where the zoom is planned to be at time t (pan and tilt need it: the camera slows them when zoomed in).
-        func plannedZoom(_ t: Double) -> Double {
-            guard zoomEnd > zoomStart else { return Double(abs(zoomJourney) < minJourney[2] ? from.zoom : to.zoom) }
-            return Double(from.zoom) + zoomJourney * min(max((t - zoomStart) / (zoomEnd - zoomStart), 0), 1)
-        }
-
-        /// Distance the map says the commands sent so far cover on axis `a` between times x and y.
-        /// `atZoom`: the lens position to use for the speed (the latest reading's), instead of the plan's.
-        func commanded(_ a: SpeedMap.Axis, from x: Double, to y: Double, atZoom: Double? = nil) -> Double {
-            guard y > x else { return 0 }
+        /// Distance the map says the commands since time x have covered on axis i, up to now (still in flight).
+        func inFlight(_ i: Int, since x: Double, now: Double, zoom: Double) -> Double {
             var total = 0.0
             for (n, cmd) in trace.commands.enumerated() {
                 let start = max(cmd.t, x)
-                let end = min(n + 1 < trace.commands.count ? trace.commands[n + 1].t : y, y)
-                if end > start {
-                    total += map.speed(a, step: Double(MoveTrace.step(cmd, a)), zoom: atZoom ?? plannedZoom((start + end) / 2 + lead)) * (end - start)
-                }
+                let end = min(n + 1 < trace.commands.count ? trace.commands[n + 1].t : now, now)
+                if end > start { total += map.speed(axes[i], step: Double(MoveTrace.step(cmd, axes[i])), zoom: zoom) * (end - start) }
             }
             return total
         }
 
         var k = 0
         while !Task.isCancelled {
-            let t0 = Double(k) * hold
-            // pt0..pt1: the part of the plan this command is for (sent `lead` early).
-            let pt0 = t0 + lead
-            // Past the end of the plan only a zoom that is still on its way keeps going (a long zoom into
-            // telephoto can take longer than the move): stopping it and finishing later shows as a pause and a
-            // second zoom.
-            if pt0 >= duration {
-                let zoomRunning = zoomStep != 0 && !zoomFinished && pt0 < max(zoomEnd, duration) + 2
-                guard zoomRunning, !readings.value.isEmpty else { break }
-            }
-            let pt1 = min(pt0 + hold, duration)
-            let pNow = duration > 0 ? min(pt0 / duration, 1) : 1
-            progress(pNow * 0.97)
+            let t = Double(k) * hold
+            progress(min(t / length, 1) * 0.97)
+            let r = readings.value.last
+            let zNow = r.map { Double($0.pose.zoom) } ?? plannedZoom(t)
 
-            // Mid-move check. Not until the camera has had time to get up to speed (its ramp is about twice the
-            // lag), and only gently: the speed map is measured now, so a big correction is more likely a late
-            // or sparse reading (a VPN gives one every quarter second) than a real error.
-            if let r = readings.value.last, pNow >= 0.25, pNow < 0.75, t0 >= 2 * lag + 0.2, t0 - lastCheck >= 0.45 {
-                lastCheck = t0
-                let tau = r.t - lag // the commands this reading reflects were sent up to here
-                for (i, a) in axes.enumerated() where a != .zoom && abs(journey[i]) >= minJourney[i] {
-                    let done = MoveTrace.coord(r.pose, a) - MoveTrace.coord(from, a)
-                    let promised = commanded(a, from: 0, to: tau)
-                    guard abs(promised) >= abs(journey[i]) * 0.05, (promised > 0) == (done > 0) || done == 0 else { continue }
-                    // How the camera really compares with the map, on this axis, in this move.
-                    // Within 10% counts as right: the reading's timing isn't exact enough to tell smaller errors.
-                    var m = min(max(done / promised, 0.7), 1.4)
-                    if abs(m - 1) < 0.15 { m = 1 }
-                    let inFlight = m * commanded(a, from: tau, to: t0)
-                    let leftNeeded = journey[i] - done - inFlight
-                    let leftPlanned = journey[i] * (1 - easing.value(pNow))
-                    guard abs(leftPlanned) > abs(journey[i]) * 0.05 else { continue }
-                    // Position error left over after allowing for the camera's real speed, within 5% left alone.
-                    var r = leftNeeded / leftPlanned
-                    if abs(r - 1) < 0.05 { r = 1 }
-                    let wanted = min(max(min(max(r, 0.8), 1.25) / m, 0.75), 1.33)
-                    if abs(wanted - scaleTarget[i]) > 0.03 { scaleTarget[i] = wanted }
-                }
-            }
-            // Zoom faster than the map: the zoom takes about a second to reach full speed, so a speed measured
-            // mid-zoom can look too SLOW just because it's still ramping (0.11.3 trusted that, picked a faster
-            // step and under-counted how far it would still travel, so the zoom ran far past the end point and
-            // came back). It can't look too FAST that way, so only that is acted on: allow for the extra travel
-            // and, if it would finish well early, drop to a slower step.
-            if zoomStep != 0, !zoomFinished, pt0 - zoomPickedAt >= 0.5, pt0 < zoomStart + 0.6 * (zoomEnd - zoomStart),
-               let r = readings.value.last {
-                let recent = readings.value.filter { $0.t >= max(zoomPickedAt - lead + lag, t0 - 0.9) }
-                if let first = recent.first, let last = recent.last, last.t - first.t >= 0.2 {
-                    let real = Double(last.pose.zoom - first.pose.zoom) / (last.t - first.t)
-                    let zNow = Double(r.pose.zoom)
-                    let mapped = map.speed(.zoom, step: Double(zoomStep), zoom: Double(first.pose.zoom + last.pose.zoom) / 2)
-                    if (real > 0) == (mapped > 0), abs(real) > abs(mapped) * 1.12 {
-                        zoomRatio = min(abs(real / mapped), 2)
-                        let tau = r.t - lag
-                        let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
-                        let timeLeft = zoomEnd - pt0
-                        if timeLeft > 0.6, (left > 0) == (zoomJourney > 0), abs(left / timeLeft) < abs(real) * 0.85 {
-                            let s = Int(map.step(.zoom, for: abs(left / timeLeft) / zoomRatio, zoom: zNow).rounded())
-                            let picked = min(max(s, 1), abs(zoomStep)) * (zoomJourney > 0 ? 1 : -1)
-                            if picked != zoomStep { zoomStep = picked; zoomPickedAt = pt0 }
-                        }
-                    }
-                }
-            }
-            // Zoom: stop when what's left is about what the camera covers while it slows to a stop. The stop is
-            // from the position readings, so a map that's a little off just finishes the zoom a little early or
-            // late, in the right place.
-            if zoomStep != 0, !zoomFinished, pt0 >= zoomStart, let r = readings.value.last {
+            // Each axis: stop once what's left (after what's already in flight) is about its coasting distance.
+            if let r {
                 let tau = r.t - lag
-                // Speeds at the lens's current position: near telephoto the zoom runs at a fraction of its
-                // mid-range speed, and counting the mid-range speed stopped it far too early (0.11.5).
-                let zNow = Double(r.pose.zoom)
-                let v = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow)) * zoomRatio
-                let left = zoomJourney - Double(r.pose.zoom - from.zoom) - zoomRatio * commanded(.zoom, from: tau, to: t0, atZoom: zNow)
-                // `left` already allows for the lag; the motion test measured the zoom coasting about 0.3 s of travel
-                // after a stop, so only the part of that beyond the lag is added.
-                if (left > 0) != (zoomJourney > 0) || abs(left) <= v * (hold / 2 + max(0, 0.3 - lag)) { zoomFinished = true }
+                for i in 0..<3 where active[i] && steps[i] != 0 {
+                    let done = MoveTrace.coord(r.pose, axes[i]) - MoveTrace.coord(from, axes[i])
+                    let left = journey[i] - done - inFlight(i, since: tau, now: t, zoom: zNow)
+                    let v = abs(map.speed(axes[i], step: Double(steps[i]), zoom: zNow))
+                    if (left > 0) != (journey[i] > 0) || abs(left) <= v * (coast + hold / 2) { active[i] = false }
+                }
             }
-            if zoomStep != 0, !zoomFinished, readings.value.isEmpty, pt0 >= zoomEnd { zoomFinished = true }
-            var steps = [0, 0, 0]
-            steps[2] = zoomFinished || pt0 < zoomStart ? 0 : zoomStep
+            // No readings at all: stop on the clock.
+            if r == nil, t >= length { active = [false, false, false] }
+            if !active.contains(true) { break }
+            // Safety: never run much past the plan.
+            if t > length + 3 { break }
+
+            // 3. Keep pan and tilt in step with the zoom (or with the clock when nothing zooms).
+            if let r, t >= 2 * lag + 0.6, t - lastRetime >= 0.5 {
+                lastRetime = t
+                let tau = r.t - lag
+                // Time the zoom (or the plan) still needs.
+                var timeLeft = max(length - t, 0.3)
+                if active[2], zoomStep != 0 {
+                    let zDone = Double(r.pose.zoom - from.zoom) + inFlight(2, since: tau, now: t, zoom: zNow)
+                    let zv = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow))
+                    if zv > 0 { timeLeft = max(abs(journey[2] - zDone) / zv, 0.3) }
+                }
+                for i in 0..<2 where active[i] && wanted[i] != 0 {
+                    let done = MoveTrace.coord(r.pose, axes[i]) - MoveTrace.coord(from, axes[i]) + inFlight(i, since: tau, now: t, zoom: zNow)
+                    let need = (journey[i] - done) / timeLeft
+                    // Gently: at most a quarter faster or slower than the plain plan.
+                    scale[i] = min(max(need / wanted[i], 0.75), 1.25)
+                }
+            }
+
             for i in 0..<2 {
-                // The rescale eases in at no more than 0.5 per second, so it never shows as a bump.
-                let cap = 0.5 * hold
-                scale[i] += min(max(scaleTarget[i] - scale[i], -cap), cap)
-                let a = axes[i]
-                let slice = pt1 - pt0
-                let speed = slice > 0 && duration > 0
-                    ? journey[i] * (easing.value(pt1 / duration) - easing.value(pt0 / duration)) / slice * scale[i] : 0
-                steps[i] = steppers[i].next(map.step(a, for: speed, zoom: plannedZoom((pt0 + pt1) / 2)), now: t0)
+                guard active[i] else { steps[i] = 0; continue }
+                let s = steppers[i].next(map.step(axes[i], for: wanted[i] * scale[i], zoom: plannedZoom(t)), now: t)
+                // A tiny journey still moves at the slowest steady step.
+                steps[i] = s != 0 ? s : (journey[i] > 0 ? c.minPanTiltStep : -c.minPanTiltStep)
             }
-            let cmd = MoveTrace.Command(t: Date().timeIntervalSince(started), pan: steps[0], tilt: steps[1], zoom: steps[2])
-            camera.drive(panSpeed: cmd.pan, tiltSpeed: cmd.tilt, zoomSpeed: cmd.zoom)
-            trace.commands.append(cmd)
-            learner.commanded(MotionMath.Command(panStep: cmd.pan, tiltStep: cmd.tilt, zoomStep: cmd.zoom), dt: hold)
+            steps[2] = active[2] ? zoomStep : 0
+            if steps != lastSent {
+                let cmd = MoveTrace.Command(t: Date().timeIntervalSince(started), pan: steps[0], tilt: steps[1], zoom: steps[2])
+                camera.drive(panSpeed: cmd.pan, tiltSpeed: cmd.tilt, zoomSpeed: cmd.zoom)
+                trace.commands.append(cmd)
+                lastSent = steps
+            }
+            learner.commanded(MotionMath.Command(panStep: steps[0], tiltStep: steps[1], zoomStep: steps[2]), dt: hold)
             k += 1
             await Self.sleep(until: started.addingTimeInterval(Double(k) * hold))
         }
@@ -767,9 +709,9 @@ public final class MoveEngine: @unchecked Sendable {
         }
     }
 
-    /// Finishes on `target`. Usually the glide already ended within the tolerance and nothing happens. A small
-    /// miss rolls in at one slow, steady speed per axis (one gentle movement, no lurch); only a big miss, or a
-    /// camera that won't report its position, uses the camera's own absolute move.
+    /// Finishes on `target`. Usually the glide already ended within the tolerance and nothing happens.
+    /// Otherwise one combined move (the camera's own absolute move, all axes together) finishes it: the old
+    /// per-axis roll-in showed as a string of separate little corrections, one axis after another.
     func settle(on target: Pose) async -> Outcome {
         let c = calibration
         guard let now = await readPose() else {
@@ -777,38 +719,6 @@ public final class MoveEngine: @unchecked Sendable {
             return .sentWithoutFeedback
         }
         if MotionMath.isOnTarget(now, target, tolerance: c.settleTolerance) { return .arrived }
-        let miss = max(abs(now.pan - target.pan), abs(now.tilt - target.tilt), abs(now.zoom - target.zoom) / 8)
-        guard miss <= 400 else { return await land(on: target) }
-        let axes = SpeedMap.Axis.allCases
-        let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03) + 0.04
-        let tolerance = axes.map { Double(c.settleTolerance) * ($0 == .zoom ? 8 : 1) }
-        var steps = axes.enumerated().map { pair -> Int in
-            let (i, a) = pair
-            let e = MoveTrace.coord(target, a) - MoveTrace.coord(now, a)
-            guard abs(e) > tolerance[i] else { return 0 }
-            // Take about 0.8 s, but never faster than a slow pan (150 units/s) or zoom (1500).
-            let speed = min(abs(e) / 0.8, a == .zoom ? 1500 : 150)
-            let step = max(Int(speedMap.step(a, for: speed, zoom: Double(now.zoom)).rounded()), 1)
-            return e > 0 ? step : -step
-        }
-        camera.drive(panSpeed: steps[0], tiltSpeed: steps[1], zoomSpeed: steps[2])
-        let deadline = Date().addingTimeInterval(3)
-        while !Task.isCancelled, Date() < deadline, steps.contains(where: { $0 != 0 }) {
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            guard let p = await camera.readPose() else { continue }
-            var changed = false
-            for (i, a) in axes.enumerated() where steps[i] != 0 {
-                let e = MoveTrace.coord(target, a) - MoveTrace.coord(p, a)
-                // Stop early by the distance it will still cover during the lag.
-                let ahead = abs(speedMap.speed(a, step: Double(steps[i]), zoom: Double(p.zoom))) * lag
-                if abs(e) <= ahead + tolerance[i] / 2 || (e > 0) != (steps[i] > 0) { steps[i] = 0; changed = true }
-            }
-            if changed { camera.drive(panSpeed: steps[0], tiltSpeed: steps[1], zoomSpeed: steps[2]) }
-        }
-        camera.stopAll()
-        if Task.isCancelled { return .cancelled }
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        if let p = await readPose(), MotionMath.isOnTarget(p, target, tolerance: c.settleTolerance) { return .arrived }
         return await land(on: target)
     }
 
