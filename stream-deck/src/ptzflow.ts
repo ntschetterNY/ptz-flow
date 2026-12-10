@@ -27,7 +27,19 @@ export type PTZState = {
 	focusMode: string;
 	scenes: string[];
 	moves: MoveInfo[];
+	/** Ecamm scene name -> id of the shot it uses; several scenes can share a shot. PTZ Flow 0.15.0 or later. */
+	sceneShots?: Record<string, string> | null;
 };
+
+/** The shot a scene key moves to: from PTZ Flow's scene map, else (older PTZ Flow) the move naming that scene. */
+export function shotForScene(state: PTZState, scene: string): MoveInfo | undefined {
+	const key = scene.trim().toLowerCase();
+	if (state.sceneShots) {
+		const entry = Object.entries(state.sceneShots).find(([name]) => name.trim().toLowerCase() === key);
+		return entry ? state.moves.find((m) => m.id === entry[1]) : undefined;
+	}
+	return state.moves.find((m) => (m.scene ?? "").trim().toLowerCase() === key);
+}
 
 /** Sends a command, e.g. `send("scene", "Sermon")` -> GET /scene/Sermon. Resolves to true when PTZ Flow accepted it. */
 export async function send(...path: (string | number)[]): Promise<boolean> {

@@ -1196,3 +1196,58 @@ final class FramePacerTests: XCTestCase {
         XCTAssertEqual(NDIVideoFrame.seconds(fromNDITimestamp: 15_000_000) ?? 0, 1.5, accuracy: 1e-9)
     }
 }
+
+final class SceneMapTests: XCTestCase {
+    func testSeveralScenesShareOneShot() {
+        var map = SceneMap()
+        map.set("pulpit", for: EcammScene(id: "1", name: "Sermon"))
+        map.set("pulpit", for: EcammScene(id: "2", name: "Sermon + notes"))
+        map.set("wide", for: EcammScene(id: "3", name: "Walk-in"))
+        XCTAssertEqual(map.moveID(forScene: "sermon + NOTES "), "pulpit")
+        XCTAssertEqual(map.moveID(for: EcammScene(id: "1", name: "Sermon")), "pulpit")
+        XCTAssertEqual(map.scenes(using: "pulpit"), ["Sermon", "Sermon + notes"])
+        // Re-pointing and clearing a scene.
+        map.set("wide", for: EcammScene(id: "2", name: "Sermon + notes"))
+        XCTAssertEqual(map.scenes(using: "pulpit"), ["Sermon"])
+        map.set(nil, for: EcammScene(id: "3", name: "Walk-in"))
+        XCTAssertNil(map.moveID(forScene: "Walk-in"))
+        map.removeMove("wide")
+        XCTAssertNil(map.moveID(forScene: "Sermon + notes"))
+        XCTAssertEqual(map.links.count, 1)
+    }
+
+    func testMigratesFromMoveSceneNames() {
+        let moves = [
+            Move(id: "a", name: "Wide", ecammScene: "Walk-in", end: .home, duration: 3, easing: .silk),
+            Move(id: "b", name: "Pulpit", ecammScene: " Sermon ", end: .home, duration: 3, easing: .silk),
+            Move(id: "c", name: "Spare", end: .home, duration: 3, easing: .silk),
+            Move(id: "d", name: "Dup", ecammScene: "sermon", end: .home, duration: 3, easing: .silk),
+        ]
+        let map = SceneMap.migrating(from: moves)
+        XCTAssertEqual(map.links.map(\.scene), ["Walk-in", "Sermon"])
+        XCTAssertEqual(map.moveID(forScene: "SERMON"), "b")
+    }
+
+    func testFollowsEcammIDsAndRenames() {
+        var map = SceneMap(links: [.init(scene: "Sermon", moveID: "pulpit")])
+        // Linked by name until Ecamm's list arrives; then it learns the id...
+        XCTAssertTrue(map.refresh(from: [EcammScene(id: "U1", name: "Sermon", group: "Service")]))
+        XCTAssertEqual(map.links.first?.sceneID, "U1")
+        XCTAssertFalse(map.refresh(from: [EcammScene(id: "U1", name: "Sermon")]))
+        // ...and follows a rename in Ecamm.
+        XCTAssertTrue(map.refresh(from: [EcammScene(id: "U1", name: "Message")]))
+        XCTAssertEqual(map.moveID(forScene: "Message"), "pulpit")
+        XCTAssertEqual(map.moveID(for: EcammScene(id: "U1", name: "Anything")), "pulpit")
+        // Group label still matches a link made by name.
+        let named = SceneMap(links: [.init(scene: "Service - Prayer", moveID: "p")])
+        XCTAssertEqual(named.moveID(for: EcammScene(id: "U9", name: "Prayer", group: "Service")), "p")
+    }
+
+    func testRemoteStateCarriesSceneShots() throws {
+        let state = RemoteState(version: "0.15.0", connected: true, running: nil, progress: 0, lastMove: nil, scene: "Sermon",
+                                tracking: false, power: nil, focusMode: "Manual", scenes: ["Sermon"], moves: [],
+                                sceneShots: ["Sermon": "pulpit", "Sermon + notes": "pulpit"])
+        let back = try JSONDecoder().decode(RemoteState.self, from: JSONEncoder().encode(state))
+        XCTAssertEqual(back.sceneShots?["Sermon + notes"], "pulpit")
+    }
+}

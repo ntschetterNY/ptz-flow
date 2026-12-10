@@ -209,7 +209,12 @@ struct MoveEditor: View {
                         Text(index < 4 ? "\(index + 1)" : "·").monospacedDigit().foregroundStyle(.secondary).frame(width: 14)
                         Text(move.name)
                         Spacer()
-                        if let scene = move.ecammScene { Text(scene).font(.caption).foregroundStyle(.secondary) }
+                        let usedBy = model.scenes(using: move.id)
+                        if !usedBy.isEmpty {
+                            Text(usedBy.count == 1 ? usedBy[0] : "\(usedBy.count) scenes")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .help(usedBy.joined(separator: ", "))
+                        }
                         Button { model.run(moveID: move.id) } label: { Image(systemName: "play.fill") }
                             .buttonStyle(.borderless)
                     }
@@ -299,34 +304,13 @@ struct MoveSettings: View {
                 .font(.caption)
             }
 
-            HStack(spacing: 4) {
-                TextField("Ecamm scene that triggers it (optional)", text: Binding(
-                    get: { move.ecammScene ?? "" },
-                    set: { move.ecammScene = $0.isEmpty ? nil : $0 }
-                ))
-                .onSubmit { model.saveMoves() }
-                if !ecamm.scenes.isEmpty {
-                    Menu {
-                        ForEach(ecamm.scenes, id: \.id) { scene in
-                            Button(scene.label) {
-                                move.ecammScene = scene.name
-                                model.saveMoves()
-                            }
-                        }
-                        if move.ecammScene != nil {
-                            Divider()
-                            Button("None") {
-                                move.ecammScene = nil
-                                model.saveMoves()
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "list.bullet")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Pick one of Ecamm's scenes")
-                }
+            let usedBy = model.scenes(using: move.id)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Image(systemName: "rectangle.on.rectangle").foregroundStyle(.secondary)
+                Text(usedBy.isEmpty ? "No Ecamm scene uses this shot yet. Pick shots for scenes in Ecamm scenes, on the right."
+                     : "Ecamm scenes: " + usedBy.joined(separator: ", "))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .font(.caption)
 
@@ -573,9 +557,10 @@ struct SideColumn: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Move the camera when the scene changes in Ecamm", isOn: $ecamm.enabled)
                         .font(.caption)
-                    Text("Clicking a scene in Ecamm (or Ecamm's own Stream Deck keys) runs the move that has that scene's name, like a PTZ Flow Stream Deck key does.")
+                    Text("Pick the shot each Ecamm scene uses. Several scenes can share one shot. Clicking a scene in Ecamm, or a Stream Deck scene key, moves the camera to its shot.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    EcammSceneShots()
                     Text(ecamm.status.text)
                         .font(.caption2)
                         .foregroundStyle(ecamm.status == .following ? Color.green : Color.secondary)
@@ -829,6 +814,74 @@ struct VersionBadge: View {
         case .failed(let t), .unavailable(let t): return t
         case .idle: return "PTZ Flow \(updater.buildLabel). Click to check for an update."
         }
+    }
+}
+
+/// Every Ecamm scene, each with a picker for the shot it uses. Scenes linked earlier that Ecamm doesn't list
+/// right now (Ecamm closed, or the scene deleted) are shown too, so they can be changed or cleared.
+struct EcammSceneShots: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var ecamm: EcammWatcher
+
+    private struct Row: Identifiable {
+        var id: String
+        var label: String
+        var scene: EcammScene?
+        var name: String
+    }
+
+    private var rows: [Row] {
+        var out = ecamm.scenes.map { Row(id: $0.id, label: $0.label, scene: $0, name: $0.name) }
+        for link in model.sceneMap.links where !ecamm.scenes.contains(where: { s in
+            link.sceneID == s.id || s.matches(link.scene)
+        }) {
+            out.append(Row(id: "name:" + link.scene.lowercased(), label: link.scene + (ecamm.scenes.isEmpty ? "" : " (not in Ecamm)"),
+                           scene: nil, name: link.scene))
+        }
+        return out
+    }
+
+    var body: some View {
+        let rows = rows
+        VStack(alignment: .leading, spacing: 3) {
+            if rows.isEmpty {
+                Text("Ecamm's scenes appear here once PTZ Flow is following Ecamm.")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+            ForEach(rows) { row in
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isLive(row) ? Color.red : Color.clear)
+                        .frame(width: 6, height: 6)
+                    Text(row.label).font(.caption).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Picker("", selection: Binding<String>(
+                        get: { shot(for: row) ?? "" },
+                        set: { id in
+                            let value = id.isEmpty ? nil : id
+                            if let scene = row.scene { model.setShot(value, for: scene) }
+                            else { model.setShot(value, forSceneNamed: row.name) }
+                        }
+                    )) {
+                        Text("No move").tag("")
+                        ForEach(model.moves) { move in Text(move.name).tag(move.id) }
+                    }
+                    .labelsHidden()
+                    .font(.caption)
+                    .frame(width: 150)
+                }
+            }
+        }
+    }
+
+    private func shot(for row: Row) -> String? {
+        if let scene = row.scene { return model.sceneMap.moveID(for: scene) }
+        return model.sceneMap.moveID(forScene: row.name)
+    }
+
+    private func isLive(_ row: Row) -> Bool {
+        guard let live = ecamm.liveScene else { return false }
+        return row.scene?.id == live.id
     }
 }
 
