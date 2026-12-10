@@ -95,7 +95,11 @@ public final class VISCAClient: @unchecked Sendable {
         if w.length > 0 && payload.count != w.length { return } // stale reply to an earlier inquiry
         // Zoom and focus replies are the same length, so length alone can't tell a late zoom answer from
         // the focus answer we're waiting for. The sequence number can, once the camera is known to echo it.
-        if sequence == w.sequence { echoesSequence = true } else if echoesSequence { return }
+        // Only an OLDER number marks a late reply. 0.14.4 dropped every reply whose number differed, and during
+        // a move (when drive commands go out between inquiries, each with a newer number) that threw away most
+        // position readings: gaps of 0.5-0.8 s and moves ending 100-300 units off on the X1 Ultra.
+        let age = Int32(bitPattern: w.sequence &- sequence)
+        if age == 0 { echoesSequence = true } else if echoesSequence && age > 0 { return }
         waiter = nil
         w.deliver(payload)
     }

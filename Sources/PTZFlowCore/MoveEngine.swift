@@ -746,7 +746,10 @@ public final class MoveEngine: @unchecked Sendable {
         trace.learn(into: &refined)
         // Where did the zoom really stop compared with the target? Move the stop lead halfway toward what
         // would have hit it (only for a zoom stopped by the rule at a measured speed).
-        if zoomStep != 0, let v = zoomStopSpeed, v > 300, let end = trace.samples.last?.pose {
+        // Only when a reading came in well after the stop (a missing final reading taught it a wrong lead).
+        if zoomStep != 0, let v = zoomStopSpeed, v > 300, let last = trace.samples.last,
+           let stopT = trace.commands.last?.t, last.t >= stopT + 0.2 {
+            let end = last.pose
             let over = Double(end.zoom - to.zoom) * (journey[2] > 0 ? 1 : -1)
             if abs(over) < 3000 {
                 let ideal = min(max(zoomStopLead + over / v, 0), 0.6)
