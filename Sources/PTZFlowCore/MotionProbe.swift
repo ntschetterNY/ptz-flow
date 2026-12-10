@@ -365,16 +365,22 @@ public final class MotionProbe: @unchecked Sendable {
 
     private func waitUntilStill(timeout: Double) async {
         let until = Date().addingTimeInterval(timeout)
+        // Judge only NEW readings (0.14.5): with one reading every 250 ms the same one was seen several times
+        // and taken for "still", so the next test started while the camera was still moving (no tele sweep,
+        // coast measured as 0).
         var lastPose: Pose?
-        var stillSince: Date?
+        var seen = samples.value.count
+        var stillReadings = 0
         while !Task.isCancelled, Date() < until {
             try? await Task.sleep(nanoseconds: 60_000_000)
-            let p = samples.value.last?.pose
-            if let p, let l = lastPose, abs(p.pan - l.pan) <= 1, abs(p.tilt - l.tilt) <= 1, abs(p.zoom - l.zoom) <= 4 {
-                if stillSince == nil { stillSince = Date() }
-                if Date().timeIntervalSince(stillSince!) >= 0.25 { return }
+            let all = samples.value
+            guard all.count > seen, let p = all.last?.pose else { continue }
+            seen = all.count
+            if let l = lastPose, abs(p.pan - l.pan) <= 1, abs(p.tilt - l.tilt) <= 1, abs(p.zoom - l.zoom) <= 4 {
+                stillReadings += 1
+                if stillReadings >= 2 { return }
             } else {
-                stillSince = nil
+                stillReadings = 0
             }
             lastPose = p
         }
