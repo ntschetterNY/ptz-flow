@@ -261,8 +261,21 @@ public final class MotionProbe: @unchecked Sendable {
         // Zoom top speed by position: the fastest step from the wide side to the tele end. The BirdDog's zoom
         // can't run as fast toward telephoto, which the step sweep above (done mid-range) can't see.
         if measureZoomFalloff && !Task.isCancelled {
-            await camera.rush(to: Pose(pan: start.pan, tilt: start.tilt, zoom: 3000))
-            await waitUntilStill(timeout: 1.5)
+            // Reach the wide side with zoom drives, not an absolute zoom: during a zoom direct the BirdDog
+            // reports the target as its position at once, so the sweep used to start while the lens was still
+            // travelling wide and recorded nothing (found on the camera, 2026-12-09).
+            camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: -1)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            camera.stopAll()
+            await waitUntilStill(timeout: 2)
+            camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: -falloffStep)
+            let wideFrom = Date()
+            while !Task.isCancelled, Date().timeIntervalSince(wideFrom) < 8 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                if let z = samples.value.last?.pose.zoom, z <= 3000 { break }
+            }
+            camera.stopAll()
+            await waitUntilStill(timeout: 2)
             let sent = Date()
             camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: falloffStep)
             var lastZoom = -1, sameSince = Date()

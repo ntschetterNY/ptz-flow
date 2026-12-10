@@ -45,6 +45,16 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     private var lastPanTiltSent = Date.distantPast
     private let lock = NSLock()
     private let inquiries = AsyncMutex()
+    /// The BirdDog answers a zoom position inquiry with the TARGET of an absolute zoom (zoom direct) as soon as
+    /// it starts, while the lens takes seconds to get there, and keeps reporting it even after a zoom stop. Any
+    /// zoom drive command makes it report the lens again (found on Nathan's X1 Ultra, 2026-12-09). So while a
+    /// zoom direct runs, a reading equal to its target is replaced by an estimate, and once it should be done
+    /// (or was stopped) one tiny zoom drive refreshes the reading before it is trusted.
+    private var lastRealZoom: Int?
+    private var zoomDirect: (from: Int, to: Int, sent: Date, until: Date)?
+    private var zoomNeedsRefresh = false
+    /// Rough speed of a zoom direct, for the estimate (units/s). Erring slow only delays the refresh.
+    static let zoomDirectSpeed = 2500.0
 
     public init(host: String, port: UInt16 = VISCA.defaultPort) {
         self.host = host
@@ -64,10 +74,58 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         async let ptAsk = client.inquire(VISCA.panTiltPositionInquiry, replyLength: 11)
         async let zAsk = client.inquire(VISCA.zoomPositionInquiry, replyLength: 7)
         let (ptReply, zReply) = await (ptAsk, zAsk)
-        guard let ptReply, let pt = VISCA.parsePanTilt(ptReply), let zReply, let z = VISCA.parseZoom(zReply) else {
+        guard let ptReply, let pt = VISCA.parsePanTilt(ptReply), let zReply, var z = VISCA.parseZoom(zReply) else {
             return nil
         }
-        return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)
+        lock.lock()
+        if let d = zoomDirect {
+            let now = Date()
+            if abs(z - d.to) <= 8 && now < d.until {
+                // Still under way: the reading is just the target. Estimate where the lens is.
+                let f = min(max(now.timeIntervalSince(d.sent) / max(d.until.timeIntervalSince(d.sent), 0.01), 0), 1)
+                z = d.from + Int((Double(d.to - d.from) * f).rounded())
+                lock.unlock()
+                return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)
+            }
+            zoomDirect = nil
+            if abs(z - d.to) <= 8 { zoomNeedsRefresh = true } // should be there by now; confirm with the lens
+        }
+        let refresh = zoomNeedsRefresh
+        zoomNeedsRefresh = false
+        if !refresh { lastRealZoom = z }
+        lock.unlock()
+        guard refresh else { return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z) }
+        await refreshZoomReading()
+        guard let again = await client.inquire(VISCA.zoomPositionInquiry, replyLength: 7), let real = VISCA.parseZoom(again) else {
+            return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)
+        }
+        lock.lock(); lastRealZoom = real; lock.unlock()
+        return Pose(pan: pt.pan, tilt: pt.tilt, zoom: real)
+    }
+
+    /// A 35 ms zoom drive at speed 0, then a stop: makes the camera report the lens again after a zoom direct.
+    private func refreshZoomReading() async {
+        client.command([0x81, 0x01, 0x04, 0x07, 0x20, 0xFF])
+        try? await Task.sleep(nanoseconds: 35_000_000)
+        client.command(VISCA.zoomStop)
+        lock.lock(); lastZoomSpeed = 0; lock.unlock()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+    }
+
+    /// Called (under `lock`) whenever a zoom direct is sent.
+    private func startZoomDirect(to target: Int) {
+        let now = Date()
+        let from = lastRealZoom ?? target
+        let d = Double(abs(target - from))
+        zoomDirect = (from, target, now, now.addingTimeInterval(d / Self.zoomDirectSpeed + 0.4))
+    }
+
+    /// Called (under `lock`) when a zoom command replaces a running zoom direct.
+    private func endZoomDirect(byDrive: Bool) {
+        guard zoomDirect != nil else { return }
+        zoomDirect = nil
+        // A moving zoom drive already makes the readings real; a stop leaves them stuck at the target.
+        zoomNeedsRefresh = !byDrive
     }
 
     public func drive(panSpeed: Int, tiltSpeed: Int, zoomSpeed: Int) {
@@ -88,6 +146,7 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
 
     private func sendZoomIfChanged(_ zoomSpeed: Int) {
         if zoomSpeed != lastZoomSpeed {
+            endZoomDirect(byDrive: zoomSpeed != 0)
             client.command(VISCA.zoomVariableExtended(speed: zoomSpeed))
             lastZoomSpeed = zoomSpeed
         }
@@ -97,6 +156,7 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         client.command(VISCA.panTiltStop)
         client.command(VISCA.zoomStop)
+        endZoomDirect(byDrive: false)
         lastZoomSpeed = 0
         lastPanTilt = (0, 0)
         lastPanTiltSent = Date()
@@ -140,6 +200,7 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         lastPanTilt = (Int.min, Int.min)
         client.command(VISCA.absolutePanTilt(pan: pose.pan, tilt: pose.tilt, panSpeed: panSpeed, tiltSpeed: tiltSpeed))
         client.command(VISCA.zoomDirect(pose.zoom))
+        startZoomDirect(to: pose.zoom)
         lastZoomSpeed = Int.min
     }
 
@@ -158,6 +219,7 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         lastPanTilt = (Int.min, Int.min) // next drive() must be sent
         client.command(VISCA.absolutePanTilt(pan: pose.pan, tilt: pose.tilt, panSpeed: speed, tiltSpeed: min(speed, 21)))
         client.command(VISCA.zoomDirect(pose.zoom))
+        startZoomDirect(to: pose.zoom)
         lastZoomSpeed = Int.min
     }
 }
