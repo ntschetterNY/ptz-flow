@@ -671,7 +671,7 @@ public final class MoveEngine: @unchecked Sendable {
 
             // 3. Keep pan and tilt in step with the zoom. Without a zoom they just run their one steady speed
             //    (re-timing them to the clock only kept changing their speed when the map was off).
-            if let r, active[2], zoomStep != 0, t >= lag + 0.8, t - lastRetime >= 0.3 {
+            if let r, active[2], zoomStep != 0, t >= 2 * lag + 0.6, t - lastRetime >= 0.5 {
                 lastRetime = t
                 let tau = r.t - lag
                 // Time the zoom (or the plan) still needs.
@@ -703,7 +703,7 @@ public final class MoveEngine: @unchecked Sendable {
                     // Keep pace with the zoom even when the plan's length was well off (half to twice the plain
                     // plan), but change by at most a quarter at a time so it never shows as a lurch.
                     let goal = min(max(need / wanted[i], 0.5), 2)
-                    scale[i] = min(max(goal, scale[i] - 0.35), scale[i] + 0.35)
+                    scale[i] = min(max(goal, scale[i] - 0.25), scale[i] + 0.25)
                 }
             }
 
