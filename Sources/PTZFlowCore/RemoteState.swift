@@ -40,9 +40,12 @@ public struct RemoteState: Codable, Equatable, Sendable {
     /// Every scene name PTZ Flow knows: the ones mapped to moves, plus any it has switched to.
     public var scenes: [String]
     public var moves: [MoveInfo]
+    /// Ecamm scene name -> the id of the shot it uses (several scenes can share one shot). 0.15.0 and later.
+    public var sceneShots: [String: String]?
 
     public init(version: String, connected: Bool, running: String?, progress: Double, lastMove: String?,
-                scene: String?, tracking: Bool, power: String?, focusMode: String, scenes: [String], moves: [MoveInfo]) {
+                scene: String?, tracking: Bool, power: String?, focusMode: String, scenes: [String], moves: [MoveInfo],
+                sceneShots: [String: String]? = nil) {
         self.version = version
         self.connected = connected
         self.running = running
@@ -53,13 +56,17 @@ public struct RemoteState: Codable, Equatable, Sendable {
         self.power = power
         self.focusMode = focusMode
         self.scenes = scenes
+        self.sceneShots = sceneShots
         self.moves = moves
     }
 
     /// Moves as the plugin sees them: the first four are presets 1...4.
-    public static func moveInfos(_ moves: [Move], hasThumbnail: (String) -> Bool) -> [MoveInfo] {
+    /// `scene` names the first Ecamm scene that uses each shot (nil: the move's own legacy scene name).
+    public static func moveInfos(_ moves: [Move], scene: ((String) -> String?)? = nil,
+                                 hasThumbnail: (String) -> Bool) -> [MoveInfo] {
         moves.enumerated().map { i, m in
-            MoveInfo(id: m.id, name: m.name, scene: m.ecammScene.flatMap { $0.isEmpty ? nil : $0 },
+            MoveInfo(id: m.id, name: m.name,
+                     scene: scene.map { $0(m.id) } ?? m.ecammScene.flatMap { $0.isEmpty ? nil : $0 },
                      preset: i < 4 ? i + 1 : nil, hasThumbnail: hasThumbnail(m.id))
         }
     }

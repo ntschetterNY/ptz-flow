@@ -3,7 +3,7 @@ import { action, type KeyDownEvent, type KeyUpEvent, type WillDisappearEvent } f
 import type { Axis } from "../jog";
 import { mixer } from "../mixer";
 
-import { ptzState, send, type PTZState } from "../ptzflow";
+import { ptzState, send, shotForScene, type PTZState } from "../ptzflow";
 import { COLORS, type Icon, iconKey, type Look, shotKey, textKey } from "../render";
 import { LiveAction } from "./base";
 
@@ -32,7 +32,7 @@ export class SceneAction extends LiveAction<SceneSettings> {
 		const scene = settings.scene ?? "";
 		if (!state) return textKey({ caption: "Offline", name: scene, look: "offline" });
 		const live = same(state.scene, scene);
-		const move = state.moves.find((m) => same(m.scene, scene));
+		const move = shotForScene(state, scene);
 		const running = !!move && state.running === move.id;
 		return textKey({
 			caption: live ? "Live" : "Scene",
