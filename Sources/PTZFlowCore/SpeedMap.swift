@@ -36,6 +36,8 @@ public struct SpeedMap: Codable, Equatable, Sendable {
     /// nil = `zoomStopLead`.
     public var zoomStopLeadOut: Double?
     public static let defaultZoomStopLead = 0.1
+    /// Zoom-outs coast further; on the church's X1 Ultra the learned lead settled near 0.25 s (12-09).
+    public static let defaultZoomStopLeadOut = 0.25
 
     /// Zoom positions where `zoomCap` is kept (every 2048, wide end to tele end).
     public static let zoomPositions: [Double] = stride(from: 0.0, through: 16384, by: 2048).map { $0 }
