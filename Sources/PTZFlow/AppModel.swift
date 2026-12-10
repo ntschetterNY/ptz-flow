@@ -849,8 +849,16 @@ final class AppModel: ObservableObject {
             guard let jog = RemoteJog.parse(route) else { return .json(404, #"{"error":"use /jog/<pan>/<tilt>/<zoom>, each -1 to 1, or /jog/stop"}"#) }
             remoteJog(jog)
             return .json(200, #"{"ok":true}"#)
+        case ("motiontest", 1):
+            // Same as the Settings button (lets the motion test be run from a script).
+            runMotionTest()
+            return .json(200, #"{"ok":true}"#)
+        case ("speedmap", 1):
+            // The learned and measured speeds, for checking the motion from a script.
+            guard let engine, let data = try? JSONEncoder().encode(engine.speedMap) else { return .json(404, #"{"error":"not connected"}"#) }
+            return ControlResponse(status: 200, body: data, contentType: "application/json")
         case ("status", 1):
-            return .json(200, "{\"connected\":\(connected),\"running\":\(runningMoveID.map { "\"\($0)\"" } ?? "null"),\"tracking\":\(trackingEnabled),\"version\":\"\(AppVersion.running)\"}")
+            return .json(200, "{\"connected\":\(connected),\"running\":\(runningMoveID.map { "\"\($0)\"" } ?? "null"),\"tracking\":\(trackingEnabled),\"motionTest\":\(motionTestRunning),\"version\":\"\(AppVersion.running)\"}")
         default:
             return .json(404, #"{"error":"unknown route"}"#)
         }

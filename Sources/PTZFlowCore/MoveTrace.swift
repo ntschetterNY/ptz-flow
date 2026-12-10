@@ -155,7 +155,10 @@ public struct MoveTrace: Codable, Sendable {
     /// for a while, the distance it actually covered is compared with what the map predicted.
     public func learn(into map: inout SpeedMap, settle: Double = 0.15, weight: Double = 0.3) {
         guard samples.count >= 2, !commands.isEmpty else { return }
-        for a in SpeedMap.Axis.allCases {
+        // Zoom is left to the motion test (0.13.2): learning it from moves kept pulling the table up and down
+        // (a long zoom spans very different speeds across the range), and on 12-09 it had drifted so far that
+        // step 2 was taken for 1,700 units/s (really 700) and step 15 for half its real speed.
+        for a in [SpeedMap.Axis.pan, .tilt] {
             var seen: [(step: Int, ratio: Double)] = []
             // Zoom near telephoto has a lower top speed than the table (which is measured mid-range): what's
             // seen there teaches that cap, not the table.
