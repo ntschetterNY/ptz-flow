@@ -332,7 +332,8 @@ struct MoveSettings: View {
 
             HStack {
                 Image(systemName: "camera.aperture").foregroundStyle(.secondary)
-                Text(move.focus == nil ? "Focus: automatic on arrival" : "Focus: saved point")
+                Text(move.focus != nil ? "Focus: saved point"
+                     : model.fixedFocus != nil ? "Focus: fixed point" : "Focus: automatic on arrival")
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button(move.focus == nil ? "Save focus" : "Re-save") { model.captureFocus(for: move.id) }
@@ -481,7 +482,9 @@ struct SideColumn: View {
                 .labelsHidden()
                 .onChange(of: model.focusMode) { _, _ in model.applyFocusMode() }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(model.focusMode == .manual
+                    Text(model.fixedFocus != nil
+                         ? "Fixed focus point is on: every move goes back to it, and the camera never refocuses on its own."
+                         : model.focusMode == .manual
                          ? "Focus stays where you set it."
                          : "Focus holds during a move, then the camera focuses once when it arrives and stays locked. AI tracking uses continuous focus while it follows someone.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -493,7 +496,22 @@ struct SideColumn: View {
                         Button { model.nudgeFocus(farther: true) } label: { Label("Farther", systemImage: "plus.magnifyingglass") }
                     }
                     .help("Fine-tune focus by hand, then use Save focus on a move to keep it for that scene")
-                    Text("A move with a saved focus always goes to that exact focus instead.")
+                    Divider()
+                    HStack {
+                        Image(systemName: "scope").foregroundStyle(model.fixedFocus != nil ? Color.accentColor : .secondary)
+                        Text(model.fixedFocus != nil ? "Fixed focus point: on" : "Fixed focus point: off")
+                            .font(.caption)
+                    }
+                    HStack {
+                        Button(model.fixedFocus == nil ? "Set to current focus" : "Re-set") { model.captureFixedFocus() }
+                            .help("Get the shot sharp (Refocus now, or Nearer / Farther), then set. Every move will go to exactly this focus.")
+                        if model.fixedFocus != nil {
+                            Button("Go to it") { model.goToFixedFocus() }
+                                .help("Send the lens back to the fixed focus point now (Stream Deck: /focus/fixed)")
+                            Button("Clear") { model.clearFixedFocus() }
+                        }
+                    }
+                    Text("A move with its own saved focus goes to that focus instead.")
                         .font(.caption2).foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
