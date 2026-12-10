@@ -353,11 +353,12 @@ final class CoordinationTests: XCTestCase {
         XCTAssertGreaterThan(r.panVelocity, 0)
     }
 
-    /// Zoom runs twice as fast as the map thinks. The first move learns that; the next one keeps pan and zoom
-    /// at about the same percentage of their journeys.
+    /// Zoom runs 30% faster than the map thinks (the zoom is no longer learned from moves, only from the motion
+    /// test). Pan keeps pace with the zoom's measured speed, so both stay at about the same share of their
+    /// journeys.
     func testPanAndZoomMoveTogether() async {
         let cam = SimulatedCamera()
-        cam.zoomScale = 2
+        cam.zoomScale = 1.3
         var c = MotionCalibration()
         c.tickRate = 50
         let engine = MoveEngine(camera: cam, calibration: c)
