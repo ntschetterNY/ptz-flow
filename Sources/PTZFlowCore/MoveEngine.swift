@@ -571,7 +571,9 @@ public final class MoveEngine: @unchecked Sendable {
             // The slowest step that still finishes within the move's time (the fastest if none does).
             var n = 15
             for s in 1...15 where runTime(s) <= length { n = s; break }
-            length = max(runTime(n), 0.5)
+            // Plus ~0.3 s: the zoom starts later and ramps longer than pan and tilt (0.68 s against 0.5 s), and
+            // on 12-09 every move ran 0.3–0.8 s past its plan, so pan and tilt started too fast and braked.
+            length = max(runTime(n) + 0.3, 0.5)
             zoomStep = journey[2] > 0 ? n : -n
         }
         /// Seconds the zoom (at its steady step, by the map) takes from position a to b.
@@ -705,7 +707,12 @@ public final class MoveEngine: @unchecked Sendable {
                             var v = (journey[i] - done) / remaining
                             let lo = abs(wanted[i]) * 0.6, hi = abs(wanted[i]) * 1.6
                             v = journey[i] > 0 ? min(max(v, lo), hi) : max(min(v, -lo), -hi)
-                            if abs(v - pace[i]) > abs(pace[i]) * 0.1 { pace[i] = v }
+                            // Re-pace only when, at the current pace, the axis would finish clearly apart from the
+                            // zoom (0.15.6): at low tilt steps one step is ~25% of the speed, so a 10% rule still
+                            // showed as small jerks. A finish 0.35 s off is less visible than a speed change.
+                            let rem = journey[i] - done
+                            let finish = pace[i] != 0 ? rem / pace[i] : .infinity
+                            if abs(finish - remaining) > max(0.35, 0.15 * remaining) { pace[i] = v }
                         }
                         lastPace = t
                     }
