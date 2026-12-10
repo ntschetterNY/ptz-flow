@@ -571,9 +571,7 @@ public final class MoveEngine: @unchecked Sendable {
             // The slowest step that still finishes within the move's time (the fastest if none does).
             var n = 15
             for s in 1...15 where runTime(s) <= length { n = s; break }
-            // Plus ~0.3 s: the zoom starts later and ramps longer than pan and tilt (0.68 s against 0.5 s), and
-            // on 12-09 every move ran 0.3–0.8 s past its plan, so pan and tilt started too fast and braked.
-            length = max(runTime(n) + 0.3, 0.5)
+            length = max(runTime(n), 0.5)
             zoomStep = journey[2] > 0 ? n : -n
         }
         /// Seconds the zoom (at its steady step, by the map) takes from position a to b.
