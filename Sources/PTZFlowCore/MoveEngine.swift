@@ -647,7 +647,14 @@ public final class MoveEngine: @unchecked Sendable {
                 var timeLeft = max(length - t, 0.3)
                 if active[2], zoomStep != 0 {
                     let zDone = Double(r.pose.zoom - from.zoom) + inFlight(2, since: tau, now: t, zoom: zNow)
-                    let zv = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow))
+                    // The zoom's real speed from the last ~0.6 s of readings once it's past its ramp (the map can
+                    // still be off, and keeping pace with the real zoom is the point); the map's until then.
+                    var zv = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow))
+                    let recent = readings.value.filter { $0.t >= r.t - 0.6 }
+                    if t >= 1.0 + lag, let a = recent.first, a.t <= r.t - 0.3 {
+                        let real = abs(Double(r.pose.zoom - a.pose.zoom)) / (r.t - a.t)
+                        if real > zv * 0.3 { zv = real }
+                    }
                     if zv > 0 { timeLeft = max(abs(journey[2] - zDone) / zv, 0.3) }
                 }
                 for i in 0..<2 where active[i] && wanted[i] != 0 {
