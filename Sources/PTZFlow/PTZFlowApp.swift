@@ -20,5 +20,12 @@ struct PTZFlowApp: App {
                 .frame(minWidth: 1000, minHeight: 640)
                 .preferredColorScheme(.dark)
         }
+        Window("Ecamm Scenes", id: EcammScenesWindow.id) {
+            EcammScenesWindow()
+                .environmentObject(model)
+                .environmentObject(model.ecamm)
+                .preferredColorScheme(.dark)
+        }
+        .defaultSize(width: 420, height: 520)
     }
 }
