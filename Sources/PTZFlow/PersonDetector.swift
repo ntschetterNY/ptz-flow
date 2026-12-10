@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import PTZFlowCore
 import Vision
@@ -15,7 +16,7 @@ final class PersonDetector: @unchecked Sendable {
     var upperBodyOnly = true
 
     /// `completion` is called on a background queue with boxes normalized 0...1, origin top-left.
-    func process(_ image: CGImage, completion: @escaping @Sendable ([Detection]) -> Void) {
+    func process(_ image: CVPixelBuffer, completion: @escaping @Sendable ([Detection]) -> Void) {
         busy.lock()
         let now = Date()
         guard !isBusy, now.timeIntervalSince(lastRun) >= 1 / maxRate else {
@@ -35,7 +36,7 @@ final class PersonDetector: @unchecked Sendable {
             }
             let request = VNDetectHumanRectanglesRequest()
             request.upperBodyOnly = upperBody
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            let handler = VNImageRequestHandler(cvPixelBuffer: image, options: [:])
             do {
                 try handler.perform([request])
             } catch {
