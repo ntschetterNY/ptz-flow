@@ -657,8 +657,9 @@ public final class MoveEngine: @unchecked Sendable {
             // Safety: never run much past the plan.
             if t > length + 3 { break }
 
-            // 3. Keep pan and tilt in step with the zoom (or with the clock when nothing zooms).
-            if let r, t >= 2 * lag + 0.6, t - lastRetime >= 0.5 {
+            // 3. Keep pan and tilt in step with the zoom. Without a zoom they just run their one steady speed
+            //    (re-timing them to the clock only kept changing their speed when the map was off).
+            if let r, active[2], zoomStep != 0, t >= 2 * lag + 0.6, t - lastRetime >= 0.5 {
                 lastRetime = t
                 let tau = r.t - lag
                 // Time the zoom (or the plan) still needs.
@@ -669,8 +670,20 @@ public final class MoveEngine: @unchecked Sendable {
                     let real = measuredZoomSpeed(at: r)
                     let zDone = Double(r.pose.zoom - from.zoom)
                         + (real.map { (journey[2] > 0 ? 1 : -1) * $0 * max(t - tau, 0) } ?? inFlight(2, since: tau, now: t, zoom: zNow))
-                    let zv = real ?? abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow))
-                    if zv > 0 { timeLeft = max(abs(journey[2] - zDone) / zv, 0.3) }
+                    // The rest of the zoom's path at the map's speed for each part of it (the zoom slows toward
+                    // telephoto), scaled by how the real zoom compares with the map right now.
+                    let mapNow = abs(map.speed(.zoom, step: Double(zoomStep), zoom: zNow))
+                    let ratio = min(max((real ?? mapNow) / max(mapNow, 1), 0.25), 4)
+                    let rest = journey[2] - zDone
+                    var need = 0.0
+                    if (rest > 0) == (journey[2] > 0) {
+                        let zFrom = Double(from.zoom) + zDone
+                        for q in 0..<16 {
+                            let z = zFrom + rest * (Double(q) + 0.5) / 16
+                            need += abs(rest) / 16 / max(abs(map.speed(.zoom, step: Double(zoomStep), zoom: z)) * ratio, 1)
+                        }
+                    }
+                    timeLeft = max(need, 0.3)
                 }
                 for i in 0..<2 where active[i] && wanted[i] != 0 {
                     let done = MoveTrace.coord(r.pose, axes[i]) - MoveTrace.coord(from, axes[i]) + inFlight(i, since: tau, now: t, zoom: zNow)
