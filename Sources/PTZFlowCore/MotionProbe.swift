@@ -294,13 +294,29 @@ public final class MotionProbe: @unchecked Sendable {
     /// speed. On Nathan's camera the zoom runs ~6,500 u/s around 8192 but the table's step 15 says 4,322, so
     /// every cap came out about a third too low and a zoom to tele finished 0.6 s early.
     static func falloff(_ run: [(t: Double, zoom: Double)], top: Double? = nil) -> [Double]? {
+        // 0.14.2: speeds from consecutive readings. A window of readings around each anchor held too few of
+        // them at full speed (one every 250 ms at ~4,300 u/s), so the sweep sometimes measured nothing.
+        var pairs: [(zoom: Double, speed: Double)] = []
+        var kept: [(t: Double, zoom: Double)] = []
+        for p in run where p.zoom < 16384 - 40 {
+            if let l = kept.last, l.zoom == p.zoom { continue }
+            kept.append(p)
+        }
+        if kept.count >= 2 {
+            for n in 1..<kept.count {
+                let dt = kept[n].t - kept[n - 1].t
+                guard dt >= 0.05, dt <= 0.8 else { continue }
+                let v = (kept[n].zoom - kept[n - 1].zoom) / dt
+                if v > 0 { pairs.append(((kept[n].zoom + kept[n - 1].zoom) / 2, v)) }
+            }
+        }
         func speed(around z: Double) -> Double? {
-            let near = run.filter { abs($0.zoom - z) <= 1100 && $0.zoom < 16384 - 40 }
-            guard near.count >= 3, let a = near.first, let b = near.last, b.t - a.t >= 0.25 else { return nil }
-            let mt = near.map(\.t).reduce(0, +) / Double(near.count), mz = near.map(\.zoom).reduce(0, +) / Double(near.count)
-            var num = 0.0, den = 0.0
-            for p in near { num += (p.t - mt) * (p.zoom - mz); den += (p.t - mt) * (p.t - mt) }
-            return den > 0 && num > 0 ? num / den : nil
+            let near = pairs.filter { abs($0.zoom - z) <= 1024 }.map(\.speed).sorted()
+            if !near.isEmpty { return near[near.count / 2] }
+            // Nothing right there: the nearest pair on each side, interpolated.
+            guard let lo = pairs.filter({ $0.zoom < z }).max(by: { $0.zoom < $1.zoom }),
+                  let hi = pairs.filter({ $0.zoom > z }).min(by: { $0.zoom < $1.zoom }), hi.zoom - lo.zoom <= 4096 else { return nil }
+            return lo.speed + (hi.speed - lo.speed) * (z - lo.zoom) / (hi.zoom - lo.zoom)
         }
         guard let measured = speed(around: 8192) ?? speed(around: 10240), measured > 0 else { return nil }
         let reference = top.flatMap { $0 > 0 ? $0 : nil } ?? measured

@@ -235,6 +235,34 @@ public struct MoveTrace: Codable, Sendable {
                 map.learn(a, step: o.step, measured: map.speed(a, step: Double(o.step)) * o.ratio / before, weight: weight)
             }
         }
+        learnZoomCap(into: &map)
+    }
+
+    /// The zoom's lower top speed toward telephoto, from this move (0.14.2). Only the cap is taught, never the
+    /// step table (that drifted when moves taught it). Uses the one steady zoom run, after its ramp and before
+    /// its stop, in pairs of readings; only where the cap matters (past 8192, at fast steps).
+    func learnZoomCap(into map: inout SpeedMap) {
+        guard let first = commands.firstIndex(where: { $0.zoom != 0 }) else { return }
+        let step = commands[first].zoom
+        guard abs(step) >= 10 else { return }
+        let stop = commands[(first + 1)...].first { $0.zoom != step }?.t ?? (commands.last?.t ?? 0)
+        let from = commands[first].t + lag + 0.8, until = stop
+        var run: [Sample] = []
+        for s in samples where s.t >= from && s.t <= until {
+            if let l = run.last, l.pose.zoom == s.pose.zoom { continue }
+            run.append(s)
+        }
+        guard run.count >= 2 else { return }
+        for n in 1..<run.count {
+            let a = run[n - 1], b = run[n]
+            let dt = b.t - a.t
+            guard dt >= 0.15, dt <= 0.6 else { continue }
+            let v = Double(b.pose.zoom - a.pose.zoom) / dt
+            guard (v > 0) == (step > 0), abs(v) > 100 else { continue }
+            let mid = Double(a.pose.zoom + b.pose.zoom) / 2
+            guard mid > 8192 else { continue }
+            map.learnZoomCap(at: mid, step: abs(step), measured: abs(v), weight: 0.25)
+        }
     }
 }
 
