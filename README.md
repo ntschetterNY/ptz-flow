@@ -98,6 +98,7 @@ PTZ Flow has to be running. To check that it's listening, open `http://127.0.0.1
 | `/track/on`, `/track/off`, `/track/toggle` | AI tracking (it eases in and out) |
 | `/stop` | hold the camera where it is |
 | `/focus` | focus once on the current shot (One Push) and hold it |
+| `/focus/fixed` | send the lens back to the fixed focus point (Settings › Focus › Fixed focus point) |
 | `/status` | JSON status |
 | `/state` | full JSON state for the Stream Deck plugin (scenes, presets, moves, what's live) |
 | `/thumbnail/<move id>` | a move's end-point picture (JPEG) |
