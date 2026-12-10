@@ -705,12 +705,10 @@ public final class MoveEngine: @unchecked Sendable {
                             var v = (journey[i] - done) / remaining
                             let lo = abs(wanted[i]) * 0.6, hi = abs(wanted[i]) * 1.6
                             v = journey[i] > 0 ? min(max(v, lo), hi) : max(min(v, -lo), -hi)
-                            // Re-pace only when, at the current pace, the axis would finish clearly apart from the
-                            // zoom (0.15.6): at low tilt steps one step is ~25% of the speed, so a 10% rule still
-                            // showed as small jerks. A finish 0.35 s off is less visible than a speed change.
-                            let rem = journey[i] - done
-                            let finish = pace[i] != 0 ? rem / pace[i] : .infinity
-                            if abs(finish - remaining) > max(0.35, 0.15 * remaining) { pace[i] = v }
+                            // Re-pace when more than 10% off. 0.15.6 waited until the finish would be 0.35 s apart
+                            // from the zoom's: on the camera axes then fell ~45 behind and caught up in a burst
+                            // (1 Smooth of 14, against 5 of 14 with this rule).
+                            if abs(v - pace[i]) > abs(pace[i]) * 0.1 { pace[i] = v }
                         }
                         lastPace = t
                     }
