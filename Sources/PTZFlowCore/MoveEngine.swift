@@ -599,7 +599,12 @@ public final class MoveEngine: @unchecked Sendable {
         }
         defer { reader.cancel() }
 
-        var steppers = [SteadyStepper(limit: 255, minMoving: c.minPanTiltStep), SteadyStepper(limit: 255, minMoving: c.minPanTiltStep)]
+        // Slowest step per axis. A tiny journey (less than the usual slowest step covers in about a second)
+        // uses step 1 instead: on 12-09 a 15-unit pan at step 4 ran 24 units and had to come back.
+        let minStep = (0..<2).map { i -> Int in
+            abs(journey[i]) < abs(map.speed(axes[i], step: Double(c.minPanTiltStep), zoom: Double(from.zoom))) * 1.2 ? 1 : c.minPanTiltStep
+        }
+        var steppers = (0..<2).map { SteadyStepper(limit: 255, minMoving: minStep[$0]) }
         var scale = [1.0, 1.0]
         var lastRetime = -1.0
         var steps = [0, 0, 0]
@@ -699,7 +704,7 @@ public final class MoveEngine: @unchecked Sendable {
                 guard active[i] else { steps[i] = 0; continue }
                 let s = steppers[i].next(map.step(axes[i], for: wanted[i] * scale[i], zoom: plannedZoom(t)), now: t)
                 // A tiny journey still moves at the slowest steady step.
-                steps[i] = s != 0 ? s : (journey[i] > 0 ? c.minPanTiltStep : -c.minPanTiltStep)
+                steps[i] = s != 0 ? s : (journey[i] > 0 ? minStep[i] : -minStep[i])
             }
             steps[2] = active[2] ? zoomStep : 0
             if steps != lastSent {

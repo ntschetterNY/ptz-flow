@@ -1014,6 +1014,24 @@ final class ZoomFalloffTests: XCTestCase {
         XCTAssertEqual(f[7], 1 - 0.7 * (14336 - 10240) / 6144, accuracy: 0.12)
         XCTAssertLessThan(f[8], 0.55)
     }
+
+    func testFalloffIsAShareOfTheTablesTopSpeed() {
+        // The zoom runs 3000 u/s mid-range but the table's fastest step says 2000: the cap is relative to 2000
+        // (what SpeedMap multiplies it by), so where the zoom still does 2000+ it isn't capped at all.
+        var run: [(t: Double, zoom: Double)] = []
+        var z = 7000.0, t = 0.0
+        while z < 16384 {
+            run.append((t, z))
+            let f = z <= 10240 ? 1 : 1 - 0.7 * (z - 10240) / 6144
+            z += 3000 * f * 0.1
+            t += 0.1
+            if t > 30 { break }
+        }
+        guard let f = MotionProbe.falloff(run, top: 2000) else { return XCTFail("no falloff") }
+        XCTAssertEqual(f[5], 1, accuracy: 0.05)
+        XCTAssertEqual(f[7], min(1.5 * (1 - 0.7 * (14336 - 10240) / 6144), 1), accuracy: 0.15)
+        XCTAssertEqual(f[8], 1.5 * 0.3, accuracy: 0.15)
+    }
 }
 
 
