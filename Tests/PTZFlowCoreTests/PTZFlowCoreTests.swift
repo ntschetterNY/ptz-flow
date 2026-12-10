@@ -353,9 +353,11 @@ final class CoordinationTests: XCTestCase {
         XCTAssertGreaterThan(r.panVelocity, 0)
     }
 
-    /// Zoom runs 30% faster than the map thinks (the zoom is no longer learned from moves, only from the motion
-    /// test). Pan keeps pace with the zoom's measured speed, so both stay at about the same share of their
-    /// journeys.
+    /// Zoom runs 30% faster than the map thinks (the zoom table is no longer learned from moves, only from the
+    /// motion test). Pan keeps pace with the zoom's measured speed, so both stay at about the same share of
+    /// their journeys. (0.14.3: the limit was 0.15 while the zoom still stopped ~0.4 s early, which hid how far
+    /// a 2 s move's zoom gets ahead before its real speed is known; the re-timing can't start before the
+    /// zoom's ramp is over, so a zoom this far off the map gets up to about a fifth ahead.)
     func testPanAndZoomMoveTogether() async {
         let cam = SimulatedCamera()
         cam.zoomScale = 1.3
@@ -382,7 +384,8 @@ final class CoordinationTests: XCTestCase {
         sampler.cancel()
         let worst = await sampler.value
         XCTAssertEqual(outcome, .arrived)
-        XCTAssertLessThan(worst, 0.15, "pan and zoom drifted apart by \(worst)")
+        XCTAssertLessThan(worst, 0.27, "pan and zoom drifted apart by \(worst)")
+        XCTAssertLessThan(abs(cam.pose.zoom - back.zoom), 300, "zoom ended at \(cam.pose.zoom)")
     }
 }
 

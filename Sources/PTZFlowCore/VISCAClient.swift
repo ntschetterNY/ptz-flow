@@ -10,7 +10,11 @@ public final class VISCAClient: @unchecked Sendable {
     /// Smoothed time for an inquiry to come back (seconds). Over a VPN this is often 50-200 ms.
     public var roundTripTime: Double { queue.sync { rtt } }
     /// The pending inquiry: the reply length it expects, and who to hand it to.
-    private var waiter: (length: Int, deliver: ([UInt8]) -> Void)?
+    private var waiter: (length: Int, sequence: UInt32, deliver: ([UInt8]) -> Void)?
+    /// Set once the camera has answered an inquiry with that inquiry's own sequence number. From then on a
+    /// reply carrying any other number is a late answer to an earlier inquiry and is thrown away. (Until then
+    /// replies are matched by length only, so a camera that doesn't echo the number still works.)
+    private var echoesSequence = false
 
     public init(host: String, port: UInt16 = VISCA.defaultPort) {
         connection = NWConnection(
@@ -54,8 +58,8 @@ public final class VISCAClient: @unchecked Sendable {
                     if reply != nil { self.rtt = self.rtt * 0.8 + Date().timeIntervalSince(sent) * 0.2 }
                     continuation.resume(returning: reply)
                 }
-                self.waiter = (replyLength ?? 0, { finish($0) })
                 self.sequence &+= 1
+                self.waiter = (replyLength ?? 0, self.sequence, { finish($0) })
                 self.sendRaw(VISCA.packet(.inquiry, payload: payload, sequence: self.sequence))
                 self.queue.asyncAfter(deadline: .now() + wait) {
                     if !once.done {
@@ -75,7 +79,9 @@ public final class VISCAClient: @unchecked Sendable {
         connection.receiveMessage { [weak self] data, _, _, error in
             guard let self else { return }
             if let data, data.count > 8 {
-                self.handle(Array(data.dropFirst(8)))
+                let bytes = Array(data)
+                let sequence = bytes[4...7].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                self.handle(Array(bytes.dropFirst(8)), sequence: sequence)
             }
             if error == nil {
                 self.receiveLoop()
@@ -84,9 +90,12 @@ public final class VISCAClient: @unchecked Sendable {
     }
 
     /// Runs on `queue`. ACKs (`90 4y FF`) and completions (`90 5y FF`) are ignored; only inquiry replies are passed on.
-    private func handle(_ payload: [UInt8]) {
+    private func handle(_ payload: [UInt8], sequence: UInt32) {
         guard payload.count > 3, payload[1] == 0x50, let w = waiter else { return }
         if w.length > 0 && payload.count != w.length { return } // stale reply to an earlier inquiry
+        // Zoom and focus replies are the same length, so length alone can't tell a late zoom answer from
+        // the focus answer we're waiting for. The sequence number can, once the camera is known to echo it.
+        if sequence == w.sequence { echoesSequence = true } else if echoesSequence { return }
         waiter = nil
         w.deliver(payload)
     }

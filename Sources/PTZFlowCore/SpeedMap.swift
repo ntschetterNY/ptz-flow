@@ -26,6 +26,12 @@ public struct SpeedMap: Codable, Equatable, Sendable {
     /// cap, while the slow steps (under it) are hardly affected. nil = the built-in estimate.
     /// (0.11.6 kept a plain slowdown factor under `zoomFalloff`; that model was wrong and is no longer read.)
     public var zoomCap: [Double]?
+    /// How far ahead (seconds at the zoom's measured speed, counted from its latest reading) the zoom is told
+    /// to stop. Learned after every move from where the zoom really ended. nil = `defaultZoomStopLead`.
+    /// (0.14.2: the zoom stops within about 0.1 s of the command; the pan/tilt rule of lag + 0.3 s coast
+    /// stopped it 300–450 units short.)
+    public var zoomStopLead: Double?
+    public static let defaultZoomStopLead = 0.1
 
     /// Zoom positions where `zoomCap` is kept (every 2048, wide end to tele end).
     public static let zoomPositions: [Double] = stride(from: 0.0, through: 16384, by: 2048).map { $0 }

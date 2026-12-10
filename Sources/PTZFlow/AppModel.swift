@@ -400,6 +400,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Reads the lens focus until two readings in a row agree, so one stray reply (e.g. a late answer to a
+    /// zoom inquiry, which looks just like a focus answer) can never be saved as a focus point.
+    func readSteadyFocus(_ camera: PTZCamera) async -> Int? {
+        var last: Int?
+        for _ in 0..<8 {
+            guard let v = await camera.readFocus() else { continue }
+            if let last, abs(v - last) <= 32 { return v }
+            last = v
+        }
+        return nil
+    }
+
     /// Saves the lens's current focus as this move's focus point.
     func captureFocus(for moveID: String) {
         guard let camera else {
@@ -407,8 +419,7 @@ final class AppModel: ObservableObject {
             return
         }
         Task {
-            var value: Int?
-            for _ in 0..<5 where value == nil { value = await camera.readFocus() }
+            let value = await readSteadyFocus(camera)
             guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return }
             guard let value else {
                 addLog("Couldn't read the camera's focus, so it was NOT saved for “\(moves[i].name)”. Try again.")
@@ -485,8 +496,7 @@ final class AppModel: ObservableObject {
             return
         }
         Task {
-            var value: Int?
-            for _ in 0..<5 where value == nil { value = await camera.readFocus() }
+            let value = await readSteadyFocus(camera)
             guard let value else {
                 addLog("Couldn't read the camera's focus, so the fixed focus was NOT set. Try again.")
                 return
