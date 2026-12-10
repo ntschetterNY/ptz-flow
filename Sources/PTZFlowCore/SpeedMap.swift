@@ -31,6 +31,10 @@ public struct SpeedMap: Codable, Equatable, Sendable {
     /// (0.14.2: the zoom stops within about 0.1 s of the command; the pan/tilt rule of lag + 0.3 s coast
     /// stopped it 300–450 units short.)
     public var zoomStopLead: Double?
+    /// The same for zoom-outs (0.15.5). Toward wide the zoom runs fast and coasts further: on 12-09 one lead
+    /// for both left zoom-outs 150–295 past while zoom-ins already stopped 40–95 short.
+    /// nil = `zoomStopLead`.
+    public var zoomStopLeadOut: Double?
     public static let defaultZoomStopLead = 0.1
 
     /// Zoom positions where `zoomCap` is kept (every 2048, wide end to tele end).
