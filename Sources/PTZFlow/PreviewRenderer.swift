@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import PTZFlowCore
+import SwiftUI
 import VideoToolbox
 
 /// Shows NDI frames on screen the way a video player does, without going through SwiftUI or the main thread.
