@@ -253,15 +253,23 @@ public struct MoveTrace: Codable, Sendable {
             run.append(s)
         }
         guard run.count >= 2 else { return }
-        for n in 1..<run.count {
-            let a = run[n - 1], b = run[n]
+        // Windows of at least 0.45 s (single 250 ms pairs jitter by ±30%), and only where this step's table
+        // speed is at or above the cap, i.e. where the cap is what limits it. 0.15.1 also learned from slower
+        // steps, whose noisy low readings could only pull the cap down: on 12-09 it fell from 0.62 to 0.53 at
+        // zoom 10240 while step 15 really ran there at 0.85-0.95.
+        var n = 0
+        while n < run.count - 1 {
+            let a = run[n]
+            guard let k = run.indices.first(where: { $0 > n && run[$0].t - a.t >= 0.45 }) else { break }
+            defer { n = k }
+            let b = run[k]
             let dt = b.t - a.t
-            guard dt >= 0.15, dt <= 0.6 else { continue }
+            guard dt <= 1.0 else { continue }
             let v = Double(b.pose.zoom - a.pose.zoom) / dt
             guard (v > 0) == (step > 0), abs(v) > 100 else { continue }
             let mid = Double(a.pose.zoom + b.pose.zoom) / 2
-            guard mid > 8192 else { continue }
-            map.learnZoomCap(at: mid, step: abs(step), measured: abs(v), weight: 0.25)
+            guard mid > 8192, map.speed(.zoom, step: Double(abs(step))) >= map.zoomTopSpeed(atZoom: mid) * 0.95 else { continue }
+            map.learnZoomCap(at: mid, step: abs(step), measured: abs(v), weight: 0.3)
         }
     }
 }

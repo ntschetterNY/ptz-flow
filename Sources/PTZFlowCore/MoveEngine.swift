@@ -594,7 +594,7 @@ public final class MoveEngine: @unchecked Sendable {
                     let rtt = Date().timeIntervalSince(asked)
                     readings.value.append(MoveTrace.Sample(t: asked.addingTimeInterval(rtt / 2).timeIntervalSince(started), pose: p))
                 }
-                try? await Task.sleep(nanoseconds: 30_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000)
             }
         }
         defer { reader.cancel() }
