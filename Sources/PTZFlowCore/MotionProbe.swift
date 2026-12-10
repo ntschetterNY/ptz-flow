@@ -149,7 +149,7 @@ public struct MotionProbeReport: Codable, Sendable {
             lines.append(name + String(format: " %4d %8.1f %8.2f %9.1f %6.0f", l.step, l.speed, l.rampTime, l.wobble, l.coast))
         }
         if let f = zoomCap {
-            lines += ["", "Zoom top speed by zoom position (share of mid-range top speed):"]
+            lines += ["", "Zoom top speed by zoom position (share of the fastest step's speed):"]
             for (z, v) in zip(SpeedMap.zoomPositions, f) { lines.append(String(format: "zoom %5d  %4.2f", Int(z), v)) }
         }
         return lines.joined(separator: "\n") + "\n"
@@ -274,7 +274,9 @@ public final class MotionProbe: @unchecked Sendable {
             }
             camera.stopAll()
             let run = samples.value.filter { $0.t >= sent.addingTimeInterval(1.0) }
-            report.zoomCap = Self.falloff(run.map { (t: $0.t.timeIntervalSince(sent), zoom: Double($0.pose.zoom)) })
+            // Shares of the table's top speed (what SpeedMap multiplies the cap by), not of the speed around 8192.
+            let top = report.levels(.zoom).map(\.speed).max()
+            report.zoomCap = Self.falloff(run.map { (t: $0.t.timeIntervalSince(sent), zoom: Double($0.pose.zoom)) }, top: top)
             await waitUntilStill(timeout: 2)
             tick("Zoom toward telephoto")
         }
@@ -284,10 +286,14 @@ public final class MotionProbe: @unchecked Sendable {
         return Task.isCancelled ? nil : report
     }
 
-    /// Zoom speed around each SpeedMap.zoomPositions anchor, as a share of the speed around 8192, from readings
-    /// taken while the zoom ran at one steady step. Anchors below 8192 are 1; ones the run didn't reach keep the
-    /// last measured share.
-    static func falloff(_ run: [(t: Double, zoom: Double)]) -> [Double]? {
+    /// Zoom speed around each SpeedMap.zoomPositions anchor, from readings taken while the zoom ran at one
+    /// steady step, as a share of `top` (the speed table's fastest step), or of the speed around 8192 when
+    /// `top` is unknown. Anchors below 8192 are 1; ones the run didn't reach keep the last measured share.
+    ///
+    /// 0.13.5: the share used to be of the speed around 8192 while SpeedMap multiplies it by the table's top
+    /// speed. On Nathan's camera the zoom runs ~6,500 u/s around 8192 but the table's step 15 says 4,322, so
+    /// every cap came out about a third too low and a zoom to tele finished 0.6 s early.
+    static func falloff(_ run: [(t: Double, zoom: Double)], top: Double? = nil) -> [Double]? {
         func speed(around z: Double) -> Double? {
             let near = run.filter { abs($0.zoom - z) <= 1100 && $0.zoom < 16384 - 40 }
             guard near.count >= 3, let a = near.first, let b = near.last, b.t - a.t >= 0.25 else { return nil }
@@ -296,11 +302,12 @@ public final class MotionProbe: @unchecked Sendable {
             for p in near { num += (p.t - mt) * (p.zoom - mz); den += (p.t - mt) * (p.t - mt) }
             return den > 0 && num > 0 ? num / den : nil
         }
-        guard let reference = speed(around: 8192) ?? speed(around: 10240), reference > 0 else { return nil }
+        guard let measured = speed(around: 8192) ?? speed(around: 10240), measured > 0 else { return nil }
+        let reference = top.flatMap { $0 > 0 ? $0 : nil } ?? measured
         var out: [Double] = []
         for z in SpeedMap.zoomPositions {
             if z < 8192 { out.append(1); continue }
-            if let v = speed(around: z) { out.append(min(max(v / reference, 0.08), 1.2)) } else { out.append(out.last ?? 1) }
+            if let v = speed(around: z) { out.append(min(max(v / reference, 0.08), 1)) } else { out.append(out.last ?? 1) }
         }
         // The share can only fall toward telephoto; a reading hiccup must not make it rise again.
         for i in 1..<out.count where out[i] > out[i - 1] && SpeedMap.zoomPositions[i] > 8192 { out[i] = out[i - 1] }
