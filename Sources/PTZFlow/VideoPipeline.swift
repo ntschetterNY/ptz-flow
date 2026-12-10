@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import PTZFlowCore
 
@@ -25,7 +26,12 @@ final class VideoPipeline: ObservableObject {
 
     @Published private(set) var status: Status = .searching
     @Published private(set) var sources: [NDISource] = []
-    @Published private(set) var frame: CGImage?
+    /// True once frames are arriving from the current source.
+    @Published private(set) var hasVideo = false
+    /// What the camera is actually sending, e.g. "1920×1080, 59.94 fps".
+    @Published private(set) var streamInfo: String?
+    /// Draws the video. Frames go straight from the receive thread to the screen, never through the main thread.
+    let renderer = PreviewRenderer()
     @Published private(set) var detections: [Detection] = []
     /// NDI offers two streams: the camera's light proxy (Standard) or the full-quality stream (High).
     @Published var highQuality: Bool = UserDefaults.standard.bool(forKey: "ndiHighQuality") {
@@ -44,11 +50,16 @@ final class VideoPipeline: ObservableObject {
     /// Called with each analysed frame's detections (main actor).
     var onDetections: (([Detection]) -> Void)?
     /// Whether frames should be analysed at all (tracking on, or boxes shown).
-    var analyse = false
+    var analyse = false {
+        didSet {
+            analyseFlag.value = analyse
+            if !analyse, !detections.isEmpty { detections = [] }
+        }
+    }
+    private let analyseFlag = Locked(false)
 
     private var receiver: NDIReceiver?
     private let detector = PersonDetector()
-    private var lastFrameShown = Date.distantPast
 
     var selectedSourceName: String {
         get { UserDefaults.standard.string(forKey: "ndiSource") ?? "" }
@@ -92,32 +103,49 @@ final class VideoPipeline: ObservableObject {
         currentSource = source
         receiver = r
         status = .receiving(source.name)
-        r.start { [weak self] image in
-            Task { @MainActor in self?.handle(image) }
+        hasVideo = false
+        streamInfo = nil
+        renderer.reset()
+        let renderer = renderer, detector = detector, analyseFlag = analyseFlag
+        let lastInfo = Locked("")
+        r.start { [weak self] frame in
+            // Receive thread: put the frame on screen first, then (rarely) tell the main thread anything.
+            guard let buffer = renderer.show(frame) else { return }
+            let info = Self.describe(frame)
+            if info != lastInfo.value {
+                lastInfo.value = info
+                Task { @MainActor in
+                    self?.hasVideo = true
+                    self?.streamInfo = info
+                }
+            }
+            if analyseFlag.value {
+                detector.process(buffer) { found in
+                    Task { @MainActor in
+                        guard let self, self.analyse else { return }
+                        self.detections = found
+                        self.onDetections?(found)
+                    }
+                }
+            }
         }
+    }
+
+    /// The newest frame as a picture (for preset thumbnails), or nil if no video yet.
+    func snapshot() -> CGImage? {
+        hasVideo ? renderer.snapshot() : nil
+    }
+
+    nonisolated static func describe(_ frame: NDIVideoFrame) -> String {
+        let size = "\(frame.width)×\(frame.height)"
+        guard let fps = frame.frameRate else { return size }
+        return size + String(format: ", %.2f fps", fps).replacingOccurrences(of: ".00 fps", with: " fps")
     }
 
     func stop() {
         receiver?.stop()
         receiver = nil
-    }
-
-    private func handle(_ image: CGImage) {
-        let now = Date()
-        if now.timeIntervalSince(lastFrameShown) >= 1.0 / 30 {
-            frame = image
-            lastFrameShown = now
-        }
-        guard analyse else {
-            if !detections.isEmpty { detections = [] }
-            return
-        }
-        detector.process(image) { [weak self] found in
-            Task { @MainActor in
-                guard let self, self.analyse else { return }
-                self.detections = found
-                self.onDetections?(found)
-            }
-        }
+        hasVideo = false
+        streamInfo = nil
     }
 }
