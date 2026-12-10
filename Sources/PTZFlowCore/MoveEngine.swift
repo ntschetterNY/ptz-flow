@@ -622,6 +622,8 @@ public final class MoveEngine: @unchecked Sendable {
         }
 
         let firstZoomAt = 0.0
+        let zoomStopLead = min(max(map.zoomStopLead ?? SpeedMap.defaultZoomStopLead, 0), 0.6)
+        var zoomStopSpeed: Double? = nil
         /// The zoom's real speed (units/s, unsigned) from the last ~0.6 s of readings, once it's past its ramp.
         /// The map can be well off for the zoom (its speed changes a lot across the range), so this is what
         /// stops it and what pan and tilt keep pace with.
@@ -649,11 +651,16 @@ public final class MoveEngine: @unchecked Sendable {
                     var v = abs(map.speed(axes[i], step: Double(steps[i]), zoom: zNow))
                     // Zoom: when its real speed is known, trust it over the map (on 12-09 a fast zoom-out ran
                     // 900 units past the end because the map had it at half speed).
+                    var ahead = coast + hold / 2
                     if i == 2, let real = measuredZoomSpeed(at: r) {
-                        left = journey[2] - done - (journey[2] > 0 ? 1 : -1) * real * max(t - tau, 0)
+                        // The zoom stops almost at once when told (unlike pan and tilt), so count only what it
+                        // has done since its latest reading, plus the learned stop lead.
+                        left = journey[2] - done - (journey[2] > 0 ? 1 : -1) * real * max(t - r.t, 0)
                         v = real
+                        ahead = zoomStopLead + hold / 2
+                        zoomStopSpeed = real
                     }
-                    if (left > 0) != (journey[i] > 0) || abs(left) <= v * (coast + hold / 2) { active[i] = false }
+                    if (left > 0) != (journey[i] > 0) || abs(left) <= v * ahead { active[i] = false }
                 }
             }
             // No readings at all: stop on the clock.
@@ -737,6 +744,15 @@ public final class MoveEngine: @unchecked Sendable {
         guard !Task.isCancelled else { return }
         var refined = speedMap
         trace.learn(into: &refined)
+        // Where did the zoom really stop compared with the target? Move the stop lead halfway toward what
+        // would have hit it (only for a zoom stopped by the rule at a measured speed).
+        if zoomStep != 0, let v = zoomStopSpeed, v > 300, let end = trace.samples.last?.pose {
+            let over = Double(end.zoom - to.zoom) * (journey[2] > 0 ? 1 : -1)
+            if abs(over) < 3000 {
+                let ideal = min(max(zoomStopLead + over / v, 0), 0.6)
+                refined.zoomStopLead = zoomStopLead + 0.5 * (ideal - zoomStopLead)
+            }
+        }
         if refined != speedMap {
             speedMap = refined
             onSpeedMapLearned?(refined)
