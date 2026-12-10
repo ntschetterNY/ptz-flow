@@ -60,10 +60,11 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         // One position query at a time: the move loop, tracking and "Set A/B" may all ask.
         await inquiries.acquire()
         defer { Task { await inquiries.release() } }
-        guard let ptReply = await client.inquire(VISCA.panTiltPositionInquiry, replyLength: 11),
-              let pt = VISCA.parsePanTilt(ptReply),
-              let zReply = await client.inquire(VISCA.zoomPositionInquiry, replyLength: 7),
-              let z = VISCA.parseZoom(zReply) else {
+        // Both asked at once (0.15.2): one round trip per reading instead of two.
+        async let ptAsk = client.inquire(VISCA.panTiltPositionInquiry, replyLength: 11)
+        async let zAsk = client.inquire(VISCA.zoomPositionInquiry, replyLength: 7)
+        let (ptReply, zReply) = await (ptAsk, zAsk)
+        guard let ptReply, let pt = VISCA.parsePanTilt(ptReply), let zReply, let z = VISCA.parseZoom(zReply) else {
             return nil
         }
         return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)

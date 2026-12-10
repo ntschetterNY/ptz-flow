@@ -9,8 +9,10 @@ public final class VISCAClient: @unchecked Sendable {
     private var rtt: Double = 0.03
     /// Smoothed time for an inquiry to come back (seconds). Over a VPN this is often 50-200 ms.
     public var roundTripTime: Double { queue.sync { rtt } }
-    /// The pending inquiry: the reply length it expects, and who to hand it to.
-    private var waiter: (length: Int, sequence: UInt32, deliver: ([UInt8]) -> Void)?
+    /// The pending inquiries, oldest first: the reply length each expects, its sequence number, and who to hand
+    /// the reply to. Several can be in flight (0.15.2: pan/tilt and zoom are asked together, which halves the
+    /// time between position readings).
+    private var waiters: [(length: Int, sequence: UInt32, deliver: ([UInt8]) -> Void)] = []
     /// Set once the camera has answered an inquiry with that inquiry's own sequence number. From then on a
     /// reply carrying any other number is a late answer to an earlier inquiry and is thrown away. (Until then
     /// replies are matched by length only, so a camera that doesn't echo the number still works.)
@@ -59,11 +61,12 @@ public final class VISCAClient: @unchecked Sendable {
                     continuation.resume(returning: reply)
                 }
                 self.sequence &+= 1
-                self.waiter = (replyLength ?? 0, self.sequence, { finish($0) })
-                self.sendRaw(VISCA.packet(.inquiry, payload: payload, sequence: self.sequence))
+                let mine = self.sequence
+                self.waiters.append((replyLength ?? 0, mine, { finish($0) }))
+                self.sendRaw(VISCA.packet(.inquiry, payload: payload, sequence: mine))
                 self.queue.asyncAfter(deadline: .now() + wait) {
                     if !once.done {
-                        self.waiter = nil
+                        self.waiters.removeAll { $0.sequence == mine }
                         finish(nil)
                     }
                 }
@@ -91,16 +94,24 @@ public final class VISCAClient: @unchecked Sendable {
 
     /// Runs on `queue`. ACKs (`90 4y FF`) and completions (`90 5y FF`) are ignored; only inquiry replies are passed on.
     private func handle(_ payload: [UInt8], sequence: UInt32) {
-        guard payload.count > 3, payload[1] == 0x50, let w = waiter else { return }
-        if w.length > 0 && payload.count != w.length { return } // stale reply to an earlier inquiry
-        // Zoom and focus replies are the same length, so length alone can't tell a late zoom answer from
-        // the focus answer we're waiting for. The sequence number can, once the camera is known to echo it.
-        // Only an OLDER number marks a late reply. 0.14.4 dropped every reply whose number differed, and during
-        // a move (when drive commands go out between inquiries, each with a newer number) that threw away most
-        // position readings: gaps of 0.5-0.8 s and moves ending 100-300 units off on the X1 Ultra.
-        let age = Int32(bitPattern: w.sequence &- sequence)
-        if age == 0 { echoesSequence = true } else if echoesSequence && age > 0 { return }
-        waiter = nil
+        guard payload.count > 3, payload[1] == 0x50 else { return }
+        // Only waiters expecting this reply's length (a stale reply of another kind is ignored).
+        let fits = waiters.indices.filter { waiters[$0].length == 0 || waiters[$0].length == payload.count }
+        guard !fits.isEmpty else { return }
+        // Zoom and focus replies are the same length, so length alone can't tell them apart. The sequence
+        // number can, once the camera is known to echo it.
+        var pick: Int
+        if let exact = fits.first(where: { waiters[$0].sequence == sequence }) {
+            echoesSequence = true
+            pick = exact
+        } else {
+            pick = fits[0]
+            // Only an OLDER number than every waiter marks a late reply. (0.14.4 dropped every reply whose number
+            // differed; drive commands sent between inquiries carry newer numbers, so most position readings
+            // during a move were lost.)
+            if echoesSequence && Int32(bitPattern: waiters[pick].sequence &- sequence) > 0 { return }
+        }
+        let w = waiters.remove(at: pick)
         w.deliver(payload)
     }
 }
