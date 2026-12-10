@@ -78,7 +78,7 @@ Either way, also:
 
 ### Changing scenes in Ecamm (Ecamm → PTZ Flow → camera)
 
-Scenes picked in Ecamm itself also move the camera: clicking a scene in Ecamm, Ecamm's own Stream Deck keys, next/previous scene. Settings › **Ecamm scenes** lists every Ecamm scene with a picker for the PTZ Flow shot it uses; several scenes can share one shot (say three Sermon scenes all on Pulpit close). The same list drives `/scene/<name>` Stream Deck keys. It also has the on/off switch and shows whether PTZ Flow is connected. (Before 0.15.0 each move named one scene; those names are moved into this list on the first launch.)
+Scenes picked in Ecamm itself also move the camera: clicking a scene in Ecamm, Ecamm's own Stream Deck keys, next/previous scene. Settings › **Ecamm scenes** › **Pick shots for scenes…** opens a window listing every Ecamm scene with a picker for the PTZ Flow shot it uses; several scenes can share one shot (say three Sermon scenes all on Pulpit close). The same list drives `/scene/<name>` Stream Deck keys. It also has the on/off switch and shows whether PTZ Flow is connected. (Before 0.15.0 each move named one scene; those names are moved into this list on the first launch.)
 
 - The first time, Ecamm asks whether to allow **PTZ Flow**. Click **Allow** (or tick PTZ Flow later in Ecamm › Settings › Remote Control).
 - PTZ Flow finds Ecamm on the same Mac over Bonjour and asks for the live scene twice a second, so a move starts up to about half a second after the click. A PTZ Flow Stream Deck key is still instant.

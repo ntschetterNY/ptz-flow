@@ -16,7 +16,11 @@ struct ContentView: View {
             HStack(alignment: .top, spacing: 16) {
                 MovesColumn().frame(width: 320)
                 ControlColumn().frame(maxWidth: .infinity)
-                SideColumn().frame(width: 300)
+                // Scrolls, so the settings never make the window taller than the screen.
+                ScrollView(.vertical) {
+                    SideColumn().padding(.trailing, 10)
+                }
+                .frame(width: 310)
             }
             .padding(16)
         }
@@ -455,6 +459,7 @@ struct ControlColumn: View {
 struct SideColumn: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var ecamm: EcammWatcher
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -557,10 +562,17 @@ struct SideColumn: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Move the camera when the scene changes in Ecamm", isOn: $ecamm.enabled)
                         .font(.caption)
-                    Text("Pick the shot each Ecamm scene uses. Several scenes can share one shot. Clicking a scene in Ecamm, or a Stream Deck scene key, moves the camera to its shot.")
+                    Text("Each Ecamm scene uses one PTZ Flow shot; several scenes can share a shot. Clicking a scene in Ecamm, or a Stream Deck scene key, moves the camera to its shot.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    EcammSceneShots()
+                    let linked = model.sceneMap.links.count
+                    Button {
+                        openWindow(id: EcammScenesWindow.id)
+                    } label: {
+                        Label("Pick shots for scenes…" + (linked > 0 ? " (\(linked) set)" : ""), systemImage: "list.bullet.rectangle")
+                    }
+                    .font(.caption)
+                    .help("Opens a separate window listing every Ecamm scene with the shot it uses")
                     Text(ecamm.status.text)
                         .font(.caption2)
                         .foregroundStyle(ecamm.status == .following ? Color.green : Color.secondary)
@@ -588,7 +600,6 @@ struct SideColumn: View {
                 }
                 .frame(height: 180)
             }
-            Spacer()
         }
     }
 }
@@ -814,6 +825,29 @@ struct VersionBadge: View {
         case .failed(let t), .unavailable(let t): return t
         case .idle: return "PTZ Flow \(updater.buildLabel). Click to check for an update."
         }
+    }
+}
+
+/// The pop-out window for the Ecamm scene list, so a long list doesn't stretch the main window.
+struct EcammScenesWindow: View {
+    static let id = "ecamm-scenes"
+    @EnvironmentObject var ecamm: EcammWatcher
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Pick the PTZ Flow shot each Ecamm scene uses. Several scenes can share one shot.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(ecamm.status.text)
+                .font(.caption2)
+                .foregroundStyle(ecamm.status == .following ? Color.green : Color.secondary)
+            Divider()
+            ScrollView(.vertical) {
+                EcammSceneShots().padding(.trailing, 8)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 380, idealWidth: 420, minHeight: 260, idealHeight: 520)
     }
 }
 
