@@ -545,7 +545,7 @@ final class AppModel: ObservableObject {
     private let thumbnailStore = ThumbnailStore()
 
     private func saveThumbnail(for moveID: String) {
-        guard let frame = video.frame, let small = ThumbnailStore.scaled(frame, width: 480) else { return }
+        guard let frame = video.snapshot(), let small = ThumbnailStore.scaled(frame, width: 480) else { return }
         thumbnails[moveID] = small
         thumbnailStore.save(small, for: moveID)
     }
@@ -639,7 +639,7 @@ final class AppModel: ObservableObject {
             } else {
                 self.addLog("Turn On: no Turn On shot chosen, so the camera stays where it started")
             }
-            if self.video.frame == nil { self.video.findAndConnect(cameraHost: self.cameraHost) }
+            if !self.video.hasVideo { self.video.findAndConnect(cameraHost: self.cameraHost) }
         }
     }
 

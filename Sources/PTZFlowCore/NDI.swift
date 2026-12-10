@@ -22,7 +22,10 @@ public enum NDILayout {
     // NDIlib_video_frame_v2_t { int xres, yres; FourCC; int frame_rate_N, frame_rate_D; float aspect; int frame_format;
     //                            int64 timecode; uint8* p_data; int line_stride; const char* p_metadata; int64 timestamp; }
     public static let videoFrameSize = 72
-    public static let videoXres = 0, videoYres = 4, videoFourCC = 8, videoData = 40, videoStride = 48
+    public static let videoXres = 0, videoYres = 4, videoFourCC = 8, videoFrameRateN = 12, videoFrameRateD = 16
+    public static let videoData = 40, videoStride = 48, videoTimestamp = 64
+    /// NDIlib_recv_timestamp_undefined: the sender didn't stamp the frame.
+    public static let timestampUndefined = Int64.max
 
     public static let colorFormatBGRX_BGRA: Int32 = 0
     public static let bandwidthLowest: Int32 = 0
@@ -199,7 +202,7 @@ public final class NDILibrary: @unchecked Sendable {
     }
 }
 
-/// Receives one NDI source on a background thread and hands each video frame over as a CGImage.
+/// Receives one NDI source on a background thread and hands over each video frame as it arrives.
 public final class NDIReceiver: @unchecked Sendable {
     public let source: NDISource
     private let library: NDILibrary
@@ -237,7 +240,9 @@ public final class NDIReceiver: @unchecked Sendable {
         library.recvDestroy(instance)
     }
 
-    public func start(onFrame: @escaping @Sendable (CGImage) -> Void) {
+    /// Starts receiving. `onFrame` runs on the receive thread for every video frame; the frame's pixels are only
+    /// valid during the call, so copy what you need.
+    public func start(onFrame: @escaping @Sendable (NDIVideoFrame) -> Void) {
         guard !running.value else { return }
         running.value = true
         let t = Thread { [weak self] in self?.captureLoop(onFrame) }
@@ -251,44 +256,64 @@ public final class NDIReceiver: @unchecked Sendable {
         running.value = false
     }
 
-    private func captureLoop(_ onFrame: @Sendable (CGImage) -> Void) {
+    private func captureLoop(_ onFrame: @Sendable (NDIVideoFrame) -> Void) {
         let frame = UnsafeMutableRawPointer.allocate(byteCount: NDILayout.videoFrameSize, alignment: 8)
         defer { frame.deallocate() }
         while running.value {
             frame.initializeMemory(as: UInt8.self, repeating: 0, count: NDILayout.videoFrameSize)
             let type = library.recvCapture(instance, frame, nil, nil, 500)
             guard type == NDILayout.frameTypeVideo else { continue }
-            let image = Self.makeImage(frame)
+            if let video = NDIVideoFrame(frame) { onFrame(video) }
             library.recvFreeVideo(instance, frame)
-            if let image { onFrame(image) }
         }
     }
+}
 
-    /// Copies a BGRA/BGRX NDI frame into a CGImage (alpha ignored).
-    static func makeImage(_ frame: UnsafeMutableRawPointer) -> CGImage? {
+/// One received BGRA/BGRX video frame. `data` belongs to NDI and is only valid inside the receive callback.
+public struct NDIVideoFrame {
+    public let width: Int
+    public let height: Int
+    public let stride: Int
+    public let data: UnsafeMutablePointer<UInt8>
+    /// Frames per second the sender declares (e.g. 60000/1001), or nil if it didn't.
+    public let frameRate: Double?
+    /// When the sender sent the frame, in seconds on the sender's clock, or nil if it didn't say.
+    public let timestamp: Double?
+
+    init?(_ frame: UnsafeMutableRawPointer) {
         let width = Int(frame.load(fromByteOffset: NDILayout.videoXres, as: Int32.self))
         let height = Int(frame.load(fromByteOffset: NDILayout.videoYres, as: Int32.self))
         let fourCC = frame.load(fromByteOffset: NDILayout.videoFourCC, as: UInt32.self)
         let stride = Int(frame.load(fromByteOffset: NDILayout.videoStride, as: Int32.self))
         guard width > 0, height > 0, stride >= width * 4,
               fourCC == NDILayout.fourCCBGRA || fourCC == NDILayout.fourCCBGRX,
-              let data = frame.load(fromByteOffset: NDILayout.videoData, as: UnsafeMutablePointer<UInt8>?.self),
-              let provider = CGDataProvider(data: Data(bytes: data, count: stride * height) as CFData) else {
+              let data = frame.load(fromByteOffset: NDILayout.videoData, as: UnsafeMutablePointer<UInt8>?.self) else {
             return nil
         }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: stride,
-                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.data = data
+        let n = frame.load(fromByteOffset: NDILayout.videoFrameRateN, as: Int32.self)
+        let d = frame.load(fromByteOffset: NDILayout.videoFrameRateD, as: Int32.self)
+        frameRate = n > 0 && d > 0 ? Double(n) / Double(d) : nil
+        let ts = frame.load(fromByteOffset: NDILayout.videoTimestamp, as: Int64.self)
+        timestamp = NDIVideoFrame.seconds(fromNDITimestamp: ts)
+    }
+
+    /// NDI timestamps count 100 ns ticks. 0 and "undefined" mean the sender didn't stamp the frame.
+    public static func seconds(fromNDITimestamp ts: Int64) -> Double? {
+        guard ts > 0, ts != NDILayout.timestampUndefined else { return nil }
+        return Double(ts) / 10_000_000
     }
 }
 
 /// A tiny lock-protected value.
-final class Locked<T>: @unchecked Sendable {
+public final class Locked<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var _value: T
-    init(_ v: T) { _value = v }
-    var value: T {
+    public init(_ v: T) { _value = v }
+    public var value: T {
         get { lock.lock(); defer { lock.unlock() }; return _value }
         set { lock.lock(); _value = newValue; lock.unlock() }
     }

@@ -1103,3 +1103,74 @@ final class EcammRemoteTests: XCTestCase {
         XCTAssertEqual(c.url("getCurrentScene")?.absoluteString, "http://127.0.0.1:52000/getCurrentScene")
     }
 }
+
+final class FramePacerTests: XCTestCase {
+    /// Frames sent every 1/60 s but delivered with network jitter come out evenly spaced again.
+    func testJitteryArrivalsComeOutEven() {
+        var pacer = FramePacer(latency: 0.05)
+        let interval = 1.0 / 60
+        let jitter: [Double] = [0, 0.012, 0.001, 0.02, 0.003, 0.0, 0.015, 0.002, 0.018, 0.004]
+        var shown: [Double] = []
+        for i in 0..<200 {
+            let sent = 5000 + Double(i) * interval
+            let arrival = 100 + Double(i) * interval + jitter[i % jitter.count]
+            let at = pacer.presentationTime(source: sent, arrival: arrival)
+            XCTAssertGreaterThanOrEqual(at, arrival)
+            shown.append(at)
+        }
+        for (a, b) in zip(shown, shown.dropFirst()) {
+            XCTAssertEqual(b - a, interval, accuracy: 1e-6)
+        }
+    }
+
+    func testNoTimestampShowsImmediately() {
+        var pacer = FramePacer()
+        XCTAssertEqual(pacer.presentationTime(source: nil, arrival: 42), 42)
+    }
+
+    func testOneLateFrameDoesNotAddDelay() {
+        var pacer = FramePacer(latency: 0.05)
+        _ = pacer.presentationTime(source: 0, arrival: 10)
+        let offset = pacer.offset
+        // Arrives 80 ms late: shown now, but the timing stays as it was.
+        XCTAssertEqual(pacer.presentationTime(source: 0.1, arrival: 10.18), 10.18)
+        XCTAssertEqual(pacer.offset, offset)
+        XCTAssertEqual(pacer.presentationTime(source: 0.2, arrival: 10.2), 10.25, accuracy: 1e-9)
+    }
+
+    func testStaysLateReanchors() {
+        var pacer = FramePacer(latency: 0.05)
+        _ = pacer.presentationTime(source: 0, arrival: 10)
+        var last = 0.0
+        for i in 1...FramePacer.lateRunLimit {
+            last = pacer.presentationTime(source: Double(i) * 0.02, arrival: 10 + Double(i) * 0.02 + 0.2)
+        }
+        let arrival = 10 + Double(FramePacer.lateRunLimit) * 0.02 + 0.2
+        XCTAssertEqual(last, arrival + 0.05, accuracy: 1e-9)
+    }
+
+    func testStreamRestartReanchors() {
+        var pacer = FramePacer(latency: 0.05)
+        _ = pacer.presentationTime(source: 1000, arrival: 10)
+        XCTAssertEqual(pacer.presentationTime(source: 5, arrival: 10.02), 10.07, accuracy: 1e-9)
+    }
+
+    func testExtraSlackIsTrimmed() {
+        var pacer = FramePacer(latency: 0.05)
+        _ = pacer.presentationTime(source: 0, arrival: 10)
+        // The network got faster by 100 ms: after a window of frames the delay comes back down to 50 ms.
+        var at = 0.0
+        var arrival = 0.0
+        for i in 1...(FramePacer.slackWindowSize + 1) {
+            arrival = 10 + Double(i) * 0.02 - 0.1
+            at = pacer.presentationTime(source: Double(i) * 0.02, arrival: arrival)
+        }
+        XCTAssertEqual(at - arrival, 0.05, accuracy: 1e-6)
+    }
+
+    func testNDITimestampSeconds() {
+        XCTAssertNil(NDIVideoFrame.seconds(fromNDITimestamp: 0))
+        XCTAssertNil(NDIVideoFrame.seconds(fromNDITimestamp: Int64.max))
+        XCTAssertEqual(NDIVideoFrame.seconds(fromNDITimestamp: 15_000_000) ?? 0, 1.5, accuracy: 1e-9)
+    }
+}

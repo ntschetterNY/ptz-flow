@@ -601,11 +601,9 @@ struct PreviewPanel: View {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     Rectangle().fill(Color.black)
-                    if let frame = video.frame {
-                        Image(decorative: frame, scale: 1)
-                            .resizable()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                    } else {
+                    VideoLayerView(renderer: video.renderer)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    if !video.hasVideo {
                         Text(video.status.text)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -653,6 +651,10 @@ struct PreviewPanel: View {
                 .pickerStyle(.segmented)
                 .frame(width: 150)
                 .help("High uses the camera's full-quality NDI stream: sharper, more network and CPU")
+                if let info = video.streamInfo {
+                    Text(info).monospacedDigit().foregroundStyle(.secondary)
+                        .help("What the camera is sending. Standard is the camera's light proxy stream; High is the full stream Ecamm uses.")
+                }
                 Spacer()
                 Text("NDI® is a registered trademark of Vizrt NDI AB.").font(.caption2).foregroundStyle(.tertiary)
             }
