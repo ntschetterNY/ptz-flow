@@ -34,6 +34,25 @@ final class AppModel: ObservableObject {
     }
     /// One fixed lens focus position that every move goes to, unless the move has its own saved focus.
     /// While it's set, the camera never auto focuses or One Pushes on its own after a move.
+    /// The zoom the fixed focus point was set at. In manual focus the BirdDog moves the focus with the zoom, so
+    /// one focus position is only sharp near the zoom it was set at (measured 12-13: about 0.35 focus units per
+    /// zoom unit at wide, twice that at tele, with a sharp window of about ±20).
+    private var fixedFocusZoom: Int? = UserDefaults.standard.object(forKey: "fixedFocusZoom") as? Int {
+        didSet {
+            if let fixedFocusZoom { UserDefaults.standard.set(fixedFocusZoom, forKey: "fixedFocusZoom") }
+            else { UserDefaults.standard.removeObject(forKey: "fixedFocusZoom") }
+        }
+    }
+    /// How far (zoom units) from where it was set the fixed focus point is still used.
+    static let fixedFocusZoomRange = 600
+
+    /// The fixed focus point if it suits a shot at this zoom. One set before 0.15.9 has no zoom, so nothing
+    /// says where it is sharp: it is never sent on its own (it blurred every other shot) until it is set again.
+    func fixedFocus(forZoom zoom: Int?) -> Int? {
+        guard let fixedFocus, let z = fixedFocusZoom, let zoom else { return nil }
+        return abs(zoom - z) <= Self.fixedFocusZoomRange ? fixedFocus : nil
+    }
+
     @Published private(set) var fixedFocus: Int? = UserDefaults.standard.object(forKey: "fixedFocus") as? Int {
         didSet {
             if let fixedFocus { UserDefaults.standard.set(fixedFocus, forKey: "fixedFocus") }
@@ -144,7 +163,10 @@ final class AppModel: ObservableObject {
             connected = pose != nil
             addLog(pose != nil ? "Connected to camera at \(host)" : "No reply from \(host) on VISCA port 52381")
             lastZoom = pose?.zoom
-            if pose != nil, let fixedFocus { cam.setFocus(fixedFocus) } // start out at the fixed focus
+            if let f = fixedFocus(forZoom: pose?.zoom) { cam.setFocus(f) } // start out at the fixed focus if it suits this shot
+            if fixedFocus != nil, fixedFocusZoom == nil {
+                addLog("The fixed focus point was set by an older version and isn't used any more. Set it again on the shot it belongs to.")
+            }
         }
         if case .receiving = video.status {} else { video.findAndConnect(cameraHost: host) }
     }
@@ -172,7 +194,7 @@ final class AppModel: ObservableObject {
         progress = 0
         addLog("Going to “\(label)”")
         let focus = focusMode
-        let savedFocus = move.focus ?? fixedFocus
+        let savedFocus = move.focus ?? fixedFocus(forZoom: move.end.zoom)
         let focusSent = FocusLatch()
         moveTask = Task { [weak self] in
             await self?.stopTracking(easeOut: true)
@@ -269,7 +291,7 @@ final class AppModel: ObservableObject {
 
     func applyFocusMode() {
         guard let camera else { return }
-        if let fixedFocus { camera.setFocus(fixedFocus); return }
+        if let f = fixedFocus(forZoom: lastZoom) { camera.setFocus(f); return }
         switch focusMode {
         case .manual: camera.setAutoFocus(false)
         case .smoothAuto, .onePush: Task { await lockFocus(camera) }
@@ -450,6 +472,13 @@ final class AppModel: ObservableObject {
             return
         }
         Task {
+            // The focus only fits the shot it was taken on (the camera moves focus with the zoom). On 12-13 a
+            // focus taken on the wide shot was saved into Pulpit close, which then always landed soft.
+            if let move = moves.first(where: { $0.id == moveID }), let here = await camera.readPose(),
+               abs(here.pan - move.end.pan) > 40 || abs(here.tilt - move.end.tilt) > 40 || abs(here.zoom - move.end.zoom) > 400 {
+                addLog("Focus NOT saved: the camera isn't on “\(move.name)”. Go there first, get it sharp, then Save focus.")
+                return
+            }
             let value = await readSteadyFocus(camera)
             guard let i = moves.firstIndex(where: { $0.id == moveID }) else { return }
             guard let value else {
@@ -508,7 +537,7 @@ final class AppModel: ObservableObject {
             addLog("“\(move.name)” didn't reach its end point, so camera preset \(number) was NOT stored")
             return
         }
-        if let f = move.focus ?? fixedFocus {
+        if let f = move.focus ?? fixedFocus(forZoom: move.end.zoom) {
             camera.setFocus(f)
         } else {
             await lockFocus(camera)
@@ -533,8 +562,9 @@ final class AppModel: ObservableObject {
                 return
             }
             fixedFocus = value
+            fixedFocusZoom = await camera.readPose()?.zoom
             camera.setFocus(value) // manual focus, held right here
-            addLog("Fixed focus point set (\(value)). Every move now goes to it.")
+            addLog("Fixed focus point set (\(value)). Moves without their own focus that end at about this zoom go to it; others focus on arrival.")
         }
     }
 
@@ -547,6 +577,7 @@ final class AppModel: ObservableObject {
 
     func clearFixedFocus() {
         fixedFocus = nil
+        fixedFocusZoom = nil
         addLog("Fixed focus cleared. Moves without a saved focus use the focus mode again.")
         applyFocusMode()
     }
@@ -730,7 +761,7 @@ final class AppModel: ObservableObject {
                 self.addLog("Going to “\(target.name)” at full speed")
                 let outcome = await engine.rush(to: target.end)
                 self.addLog(outcome == .arrived ? "Ready: \(target.name)" : "Turn On: didn't quite reach “\(target.name)”")
-                if let f = target.focus ?? self.fixedFocus, let camera = self.camera {
+                if let f = target.focus ?? self.fixedFocus(forZoom: target.end.zoom), let camera = self.camera {
                     camera.setFocus(f)
                 } else if self.focusMode != .manual, let camera = self.camera { await self.lockFocus(camera) }
             } else {
@@ -773,7 +804,8 @@ final class AppModel: ObservableObject {
                 await stopTracking(easeOut: true)
                 // Back to a still shot: focus once and hold, like after a move (or back to the fixed point).
                 guard runningMoveID == nil, let camera else { return }
-                if let fixedFocus { camera.setFocus(fixedFocus) } else if focusMode != .manual { await lockFocus(camera) }
+                let zoom = await camera.readPose()?.zoom
+                if let f = self.fixedFocus(forZoom: zoom) { camera.setFocus(f) } else if focusMode != .manual { await lockFocus(camera) }
             }
         }
     }
@@ -797,7 +829,7 @@ final class AppModel: ObservableObject {
         trackingEnabled = true
         video.analyse = true
         // A moving subject needs continuous focus, unless this shot has its own saved focus point.
-        if focusMode != .manual, !keepFocus, fixedFocus == nil { camera.setAutoFocus(true) }
+        if focusMode != .manual, !keepFocus { camera.setAutoFocus(true) }
         addLog("AI tracking on")
         trackingTask = Task { [weak self] in
             let interval = 1.0 / 20
@@ -971,6 +1003,10 @@ final class AppModel: ObservableObject {
             return .json(200, "{\"tracking\":\(trackingEnabled)}")
         case ("focus", 1):
             refocus()
+            return .json(200, #"{"ok":true}"#)
+        case ("focus", 3) where route[1].lowercased() == "save":
+            guard moves.contains(where: { $0.id == route[2] }) else { return .json(404, #"{"error":"unknown move"}"#) }
+            captureFocus(for: route[2])
             return .json(200, #"{"ok":true}"#)
         case ("focus", 2) where route[1].lowercased() == "fixed":
             guard fixedFocus != nil else { return .json(404, #"{"error":"no fixed focus point set"}"#) }
