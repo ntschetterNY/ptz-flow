@@ -385,6 +385,9 @@ public final class MoveEngine: @unchecked Sendable {
         case stoppedShort(Pose)
     }
 
+    /// The zoom target of the last zoom direct this engine sent at the end of a glide.
+    private var zoomDirectedTo: Int?
+
     public init(camera: PTZCamera, calibration: MotionCalibration = MotionCalibration(), speedMap: SpeedMap? = nil) {
         self.camera = camera
         self.calibration = calibration
@@ -393,7 +396,10 @@ public final class MoveEngine: @unchecked Sendable {
 
     /// Runs a whole move. Most moves are just "go to the end point"; a start point (A) is optional.
     @discardableResult
-    public func perform(_ move: Move, progress: @escaping @Sendable (Double) -> Void = { _ in }) async -> Outcome {
+    /// `zoomDone` is called once, as soon as the glide's zoom has stopped (pan and tilt may still be finishing):
+    /// the moment a saved focus can be sent without the zoom dragging it off again.
+    public func perform(_ move: Move, progress: @escaping @Sendable (Double) -> Void = { _ in },
+                        zoomDone: @escaping @Sendable () -> Void = {}) async -> Outcome {
         if move.motion == .camera {
             let outcome = await cameraMove(to: move.end, speed: move.cameraSpeed, progress: progress)
             progress(1)
@@ -409,11 +415,14 @@ public final class MoveEngine: @unchecked Sendable {
             if Task.isCancelled { camera.stopAll(); return .cancelled }
             current = await readPose() ?? start
         }
+        let glideStart = current
+        zoomDirectedTo = nil
         if !MotionMath.isClose(current, move.end, calibration: calibration) {
-            await glide(from: current, to: move.end, duration: move.duration, easing: move.easing, progress: progress)
+            await glide(from: current, to: move.end, duration: move.duration, easing: move.easing, progress: progress,
+                        zoomDone: zoomDone)
         }
         if Task.isCancelled { camera.stopAll(); return .cancelled }
-        let outcome = await settle(on: move.end)
+        let outcome = await settle(on: move.end, from: glideStart)
         progress(1)
         return outcome
     }
@@ -542,7 +551,8 @@ public final class MoveEngine: @unchecked Sendable {
     /// 5. After the move, the recorded readings refine the SpeedMap.
     ///
     /// `easing` is kept for older saved moves but no longer shapes the motion.
-    func glide(from: Pose, to: Pose, duration: Double, easing _: Easing, progress: @Sendable (Double) -> Void) async {
+    func glide(from: Pose, to: Pose, duration: Double, easing _: Easing, progress: @Sendable (Double) -> Void,
+               zoomDone: @Sendable () -> Void = {}) async {
         let c = calibration
         let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
         let hold = min(max(c.holdTime, 0.04), 0.5)
@@ -648,6 +658,10 @@ public final class MoveEngine: @unchecked Sendable {
             return (v > 0) == (zoomStep > 0) && abs(v) > 50 ? abs(v) : nil
         }
 
+        var zoomReported = false
+        var zoomFinished = false
+        var zoomStoppedAt: Double? = nil
+        var zoomRest: MoveTrace.Sample? = nil
         var k = 0
         while !Task.isCancelled {
             let t = Double(k) * hold
@@ -678,6 +692,18 @@ public final class MoveEngine: @unchecked Sendable {
             }
             // No readings at all: stop on the clock.
             if r == nil, t >= length { active = [false, false, false] }
+            // 0.15.8: once the zoom has stopped and coasted to rest (its readings are real then), a miss that
+            // would put the saved focus off is finished with the camera's own zoom direct, and the saved focus
+            // goes right after. Before, the zoom was corrected by a separate landing about a second after the whole
+            // shot had stopped: a stop, a pause, then a snap. (A zoom direct sent as the stop instead of the coast
+            // was tried: the lens lurched over the last ~300 units.)
+            if !active[2], zoomStoppedAt == nil { zoomStoppedAt = t }
+            if !zoomReported, let at = zoomStoppedAt, t - at >= Self.zoomCoastTime, let r {
+                zoomReported = true
+                zoomRest = r
+                zoomFinished = finishZoom(at: r.pose.zoom, on: to.zoom)
+                zoomDone()
+            }
             if !active.contains(true) { break }
             // Safety: never run much past the plan.
             if t > length + 3 { break }
@@ -697,7 +723,9 @@ public final class MoveEngine: @unchecked Sendable {
                         let ratio = min(max(real / mapThen, 0.6), 1.6)
                         zoomRatio = zoomRatio.map { 0.5 * $0 + 0.5 * ratio } ?? ratio
                         let zNowEst = zSeen + dz * real * max(t - r.t, 0)
-                        let remaining = max(zoomTime(from: zNowEst, to: Double(to.zoom)) / (zoomRatio ?? 1), 0.3)
+                        // Pan and tilt end a little after the zoom (0.15.8), so the zoom's exact finish and the focus
+                        // that follows it happen while the shot is still moving.
+                        let remaining = max(zoomTime(from: zNowEst, to: Double(to.zoom)) / (zoomRatio ?? 1), 0.3) + Self.panTiltTail
                         let tau = r.t - lag
                         for i in 0..<2 where active[i] && journey[i] != 0 {
                             let done = MoveTrace.coord(r.pose, axes[i]) - MoveTrace.coord(from, axes[i])
@@ -712,15 +740,19 @@ public final class MoveEngine: @unchecked Sendable {
                         }
                         lastPace = t
                     }
-                } else {
-                    // The zoom has finished: bring the rest in over about half a second, never faster than 2x.
+                } else if t - lastPace >= 0.6 {
+                    // The zoom has finished. Keep the pace pan and tilt already have: 0.15.7 brought the rest in
+                    // over half a second at up to twice the speed, which showed as a burst after the zoom stopped.
+                    // Only an axis that would still need more than a second at its pace speeds up, by at most a
+                    // quarter, and an axis that would arrive within the coast slows down (it stops on the rule).
                     let tau = r.t - lag
-                    for i in 0..<2 where active[i] && journey[i] != 0 {
+                    for i in 0..<2 where active[i] && journey[i] != 0 && pace[i] != 0 {
                         let done = MoveTrace.coord(r.pose, axes[i]) - MoveTrace.coord(from, axes[i])
                             + inFlight(i, since: tau, now: t, zoom: zNow)
-                        let cap = abs(wanted[i]) * 2
-                        pace[i] = min(max((journey[i] - done) / 0.5, -cap), cap)
+                        let left = (journey[i] - done) / pace[i] // seconds at the current pace
+                        if left > 1.0 { pace[i] *= min(left, 1.25) }
                     }
+                    lastPace = t
                 }
             }
 
@@ -741,7 +773,19 @@ public final class MoveEngine: @unchecked Sendable {
             k += 1
             await Self.sleep(until: started.addingTimeInterval(Double(k) * hold))
         }
-        camera.stopAll()
+        // A zoom finished by zoom direct is left to complete (a zoom stop would cut it short).
+        if zoomFinished && !Task.isCancelled { camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: 0) } else { camera.stopAll() }
+        // Pan and tilt finished before the zoom had come to rest: finish it now.
+        if !zoomReported, !Task.isCancelled {
+            let at = zoomStoppedAt ?? Date().timeIntervalSince(started)
+            await Self.sleep(until: started.addingTimeInterval(at + Self.zoomCoastTime))
+            if let p = await readPose() {
+                zoomRest = MoveTrace.Sample(t: Date().timeIntervalSince(started), pose: p)
+                zoomFinished = finishZoom(at: p.zoom, on: to.zoom)
+            }
+            zoomReported = true
+            zoomDone()
+        }
         trace.commands.append(MoveTrace.Command(t: Date().timeIntervalSince(started), pan: 0, tilt: 0, zoom: 0))
         // Let it come to rest (the camera's own stop ramp) so the trace shows where it really ended.
         if !Task.isCancelled {
@@ -764,8 +808,10 @@ public final class MoveEngine: @unchecked Sendable {
         // Where did the zoom really stop compared with the target? Move the stop lead halfway toward what
         // would have hit it (only for a zoom stopped by the rule at a measured speed).
         // Only when a reading came in well after the stop (a missing final reading taught it a wrong lead).
-        if zoomStep != 0, let v = zoomStopSpeed, v > 300, let last = trace.samples.last,
-           let stopT = trace.commands.last?.t, last.t >= stopT + 0.2 {
+        // (0.15.8: from the reading where the zoom came to rest, before any zoom direct finished it.)
+        let zoomStopT = trace.commands.first(where: { $0.zoom == 0 && $0.t > 0 }).map(\.t) ?? trace.commands.last?.t
+        if zoomStep != 0, let v = zoomStopSpeed, v > 300, let last = zoomRest ?? trace.samples.last,
+           let stopT = zoomStopT, last.t >= stopT + 0.2 {
             let end = last.pose
             let over = Double(end.zoom - to.zoom) * (journey[2] > 0 ? 1 : -1)
             if abs(over) < 3000 {
@@ -788,17 +834,95 @@ public final class MoveEngine: @unchecked Sendable {
         }
     }
 
+    /// How long the zoom takes to come to rest after a stop (measured: about 0.3 s, network included).
+    static let zoomCoastTime = 0.3
+    /// Pan and tilt are paced to end this long after the zoom, so the zoom's exact finish (and the focus after
+    /// it) happen while the shot is still moving.
+    static let panTiltTail = 0.5
+    /// Pan/tilt units an axis may end past the end point without being brought back.
+    static let overshootAllowance = 24
+
+    /// Sends the zoom straight to `target` with the camera's zoom direct when it stopped too far off for a saved
+    /// focus to be sharp (the X1 Ultra moves the focus with the zoom, about 0.35 focus units per zoom unit at wide
+    /// and twice that at tele; a sharp picture allows about ±20). Returns whether it did. A zoom direct is
+    /// avoided when it can be: afterwards the camera ignores focus direct until a tiny zoom drive.
+    @discardableResult
+    func finishZoom(at zoom: Int, on target: Int) -> Bool {
+        let allowed = target > 12000 ? 24 : 48
+        guard abs(target - zoom) > allowed else { return false }
+        camera.zoomTo(target)
+        zoomDirectedTo = target
+        return true
+    }
+
     /// Finishes on `target`. Usually the glide already ended within the tolerance and nothing happens.
     /// Otherwise one combined move (the camera's own absolute move, all axes together) finishes it: the old
     /// per-axis roll-in showed as a string of separate little corrections, one axis after another.
-    func settle(on target: Pose) async -> Outcome {
+    func settle(on target: Pose, from: Pose? = nil) async -> Outcome {
         let c = calibration
-        guard let now = await readPose() else {
+        // A zoom direct that finishes the glide's zoom is still running: its readings are only an estimate.
+        let busy = camera.zoomBusy
+        if busy > 0 { try? await Task.sleep(nanoseconds: UInt64(busy * 1_000_000_000)) }
+        guard var now = await readPose() else {
             camera.moveAbsolute(to: target, speed: c.landingSpeed)
             return .sentWithoutFeedback
         }
+        // Right after a zoom direct the camera reports its target; the zoom is where it was sent.
+        // After a zoom direct the zoom is where the camera puts that target, which can read 100-200 off it
+        // (9269 reads 9122 on the X1 Ultra) but is the same every time: leave it.
+        if busy > 0 || zoomDirectedTo == target.zoom || abs(now.zoom - target.zoom) <= 8 { now.zoom = target.zoom }
+        VISCAClient.note("settle: at \(now.pan),\(now.tilt),\(now.zoom) target \(target.pan),\(target.tilt),\(target.zoom) busy \(busy)")
         if MotionMath.isOnTarget(now, target, tolerance: c.settleTolerance) { return .arrived }
+        // 0.15.8: the camera's absolute pan/tilt move ignores its speed byte on the X1 Ultra (700 units in about
+        // 0.35 s at speed 1 or 12, measured 12-13), so the landing was a visible snap. A small miss now creeps in
+        // at the slowest drive steps instead, and the zoom (already finished by zoom direct) is left alone.
+        let ptMiss = max(abs(now.pan - target.pan), abs(now.tilt - target.tilt))
+        if ptMiss <= 60, abs(now.zoom - target.zoom) <= 64 {
+            return await creep(to: target, from: from)
+        }
         return await land(on: target)
+    }
+
+    /// Closes a small pan/tilt gap with the slowest drive steps (about 15 units/s), stopping each axis when it is
+    /// within what it coasts. Reads like the end of the move rather than a separate correction.
+    /// An axis that went a little PAST the end point (up to `overshootAllowance`) is left there: going back is the
+    /// one correction that always shows, and a few units of framing don't.
+    func creep(to target: Pose, from: Pose? = nil, timeout: Double = 4) async -> Outcome {
+        let c = calibration
+        func overshot(_ error: Int, _ journey: Int) -> Bool {
+            journey != 0 && error != 0 && (error > 0) != (journey > 0) && abs(error) <= Self.overshootAllowance
+        }
+        let journey = from.map { (pan: target.pan - $0.pan, tilt: target.tilt - $0.tilt) } ?? (pan: 0, tilt: 0)
+        let started = Date()
+        var last: Pose?
+        var steps = (pan: 0, tilt: 0)
+        while !Task.isCancelled, Date().timeIntervalSince(started) < timeout {
+            guard let p = await camera.readPose() else { continue }
+            last = p
+            func step(_ error: Int, _ current: Int) -> Int {
+                // Keep going until within the coast (about 4 units at step 1); never start for a gap that small.
+                let a = abs(error)
+                if a <= 3 || (current == 0 && a <= c.settleTolerance) { return 0 }
+                let s = a > 30 ? 3 : (a > 14 ? 2 : 1)
+                return error > 0 ? s : -s
+            }
+            let ep = target.pan - p.pan, et = target.tilt - p.tilt
+            let next = (pan: overshot(ep, journey.pan) ? 0 : step(ep, steps.pan),
+                        tilt: overshot(et, journey.tilt) ? 0 : step(et, steps.tilt))
+            if next.pan == 0 && next.tilt == 0 { break }
+            if next != steps {
+                steps = next
+                camera.drive(panSpeed: steps.pan, tiltSpeed: steps.tilt, zoomSpeed: 0)
+            }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        camera.drive(panSpeed: 0, tiltSpeed: 0, zoomSpeed: 0)
+        if Task.isCancelled { camera.stopAll(); return .cancelled }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let end = await readPose() ?? last ?? target
+        let close = (abs(end.pan - target.pan) <= c.settleTolerance || overshot(target.pan - end.pan, journey.pan))
+            && (abs(end.tilt - target.tilt) <= c.settleTolerance || overshot(target.tilt - end.tilt, journey.tilt))
+        return close ? .arrived : .stoppedShort(end)
     }
 
     /// Finishes exactly on `target` with the camera's own absolute move at a slow speed. Usually the glide has

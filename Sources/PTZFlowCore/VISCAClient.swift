@@ -76,6 +76,35 @@ public final class VISCAClient: @unchecked Sendable {
 
     private func sendRaw(_ bytes: [UInt8]) {
         connection.send(content: Data(bytes), completion: .contentProcessed { _ in })
+        if let log = Self.trafficLog { log.write(bytes) }
+    }
+
+    /// Every packet sent, with a timestamp, in ~/Library/Logs/PTZ Flow/VISCA.log when the `logVISCA` default is
+    /// on (`defaults write io.github.ntschetterny.ptzflow logVISCA -bool YES`). For diagnosing camera quirks.
+    /// A line of text in the VISCA log (when it's on).
+    public static func note(_ text: @autoclosure () -> String) { trafficLog?.note(text()) }
+
+    static let trafficLog: TrafficLog? = UserDefaults.standard.bool(forKey: "logVISCA") ? TrafficLog() : nil
+
+    final class TrafficLog: @unchecked Sendable {
+        private let handle: FileHandle?
+        private let start = Date()
+        init() {
+            let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/PTZ Flow")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("VISCA.log")
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            handle = try? FileHandle(forWritingTo: url)
+        }
+        func note(_ text: String) {
+            let t = String(format: "%.3f", Date().timeIntervalSince(start))
+            handle?.write(Data("\(t) # \(text)\n".utf8))
+        }
+        func write(_ bytes: [UInt8]) {
+            let t = String(format: "%.3f", Date().timeIntervalSince(start))
+            let hex = bytes.dropFirst(8).map { String(format: "%02X", $0) }.joined(separator: " ")
+            handle?.write(Data("\(t) \(hex)\n".utf8))
+        }
     }
 
     private func receiveLoop() {
