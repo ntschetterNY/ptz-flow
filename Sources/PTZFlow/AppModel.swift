@@ -177,11 +177,14 @@ final class AppModel: ObservableObject {
         moveTask = Task { [weak self] in
             await self?.stopTracking(easeOut: true)
             if focus != .manual || savedFocus != nil { camera.setAutoFocus(false) } // hold focus during the move (no hunting mid-glide)
-            let outcome = await engine.perform(move) { p in
-                // A saved focus is pulled halfway through the move, while the picture is moving anyway.
-                if let f = savedFocus, p >= 0.5, focusSent.claim() { camera.setFocus(f) }
+            // A saved focus is pulled as soon as the zoom stops, while pan and tilt are still finishing. Not
+            // earlier: in manual focus the camera moves the focus along with the zoom, so a focus sent halfway
+            // (0.15.7) was dragged off by the rest of the zoom.
+            let outcome = await engine.perform(move, progress: { p in
                 Task { @MainActor in self?.progress = p }
-            }
+            }, zoomDone: {
+                if let f = savedFocus, focusSent.claim() { camera.setFocus(f) }
+            })
             guard let self, !Task.isCancelled, outcome != .cancelled else { return }
             if self.runningMoveID == runningID { self.runningMoveID = nil }
             switch outcome {
@@ -195,13 +198,15 @@ final class AppModel: ObservableObject {
                 break
             }
             if let f = savedFocus {
-                camera.setFocus(f) // again on arrival (also covers moves too short to pass halfway)
-                self.addLog(move.focus != nil ? "Focus set to the saved point for “\(label)”" : "Focus set to the fixed focus point")
-                // Once more after the lens and anything else driving the camera have settled, so a lost
-                // UDP command or a preset recalled elsewhere (e.g. by Ecamm) can't leave it somewhere else.
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                guard !Task.isCancelled else { return }
+                // Again on arrival, after the landing's zoom (the camera waits for it), then checked against the
+                // lens and sent again if it didn't get there (a lost UDP command, or a preset recalled elsewhere).
                 camera.setFocus(f)
+                let landed = await self.confirmFocus(f, camera: camera)
+                guard !Task.isCancelled else { return }
+                let what = move.focus != nil ? "the saved point for “\(label)”" : "the fixed focus point"
+                self.addLog(landed.map { $0 == f || abs($0 - f) <= Self.focusTolerance
+                    ? "Focus set to \(what) (\(f))"
+                    : "Focus for “\(label)” ended at \(String($0)), not \(f)" } ?? "Focus sent to \(what) (couldn't read it back)")
             }
             if move.trackAfterArriving { self.startTracking(keepFocus: savedFocus != nil) }
             if focus != .manual, savedFocus == nil, !move.trackAfterArriving { await self.lockFocus(camera) }
@@ -276,6 +281,7 @@ final class AppModel: ObservableObject {
     /// manual focus, given a moment to settle, and told to do a single One Push focus. Focus then stays
     /// put until the next move.
     func lockFocus(_ camera: PTZCamera) async {
+        lastRefocus = Date()
         camera.setAutoFocus(false)
         try? await Task.sleep(nanoseconds: 500_000_000) // let any wobble from stopping die away
         guard !Task.isCancelled else { return }
@@ -400,9 +406,34 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Focus readings this close to the target count as there.
+    static let focusTolerance = 12
+
+    /// Waits for a focus sent with `setFocus` to arrive, reads the lens, and sends it again (up to twice) if it
+    /// isn't there. Returns the last reading.
+    func confirmFocus(_ f: Int, camera: BirdDogCamera) async -> Int? {
+        var reading: Int?
+        for attempt in 0..<3 {
+            // Wait for any zoom the focus waits for, then for the lens itself (about a second).
+            try? await Task.sleep(nanoseconds: UInt64((camera.focusDelay + 1.4) * 1_000_000_000))
+            guard !Task.isCancelled else { return reading }
+            reading = await readSteadyFocus(camera)
+            // Focus positions wrap around 16 bits (a close-up at full tele reads just past 0).
+            if let r = reading, abs(Int(Int16(truncatingIfNeeded: r &- f))) <= Self.focusTolerance { return r }
+            if attempt < 2 { camera.setFocus(f) }
+        }
+        return reading
+    }
+
+    /// When the Refocus (One Push) last started; a focus read during it would stop it.
+    private var lastRefocus = Date.distantPast
+
     /// Reads the lens focus until two readings in a row agree, so one stray reply (e.g. a late answer to a
     /// zoom inquiry, which looks just like a focus answer) can never be saved as a focus point.
     func readSteadyFocus(_ camera: PTZCamera) async -> Int? {
+        // Let a One Push finish first: reading the focus sends a focus stop, which would end it early.
+        let sinceRefocus = Date().timeIntervalSince(lastRefocus)
+        if sinceRefocus < 2.5 { try? await Task.sleep(nanoseconds: UInt64((2.5 - sinceRefocus) * 1_000_000_000)) }
         var last: Int?
         for _ in 0..<8 {
             guard let v = await camera.readFocus() else { continue }
