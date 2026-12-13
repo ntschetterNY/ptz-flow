@@ -878,9 +878,16 @@ public final class MoveEngine: @unchecked Sendable {
         // at the slowest drive steps instead, and the zoom (already finished by zoom direct) is left alone.
         let ptMiss = max(abs(now.pan - target.pan), abs(now.tilt - target.tilt))
         if ptMiss <= 60, abs(now.zoom - target.zoom) <= 64 {
-            return await creep(to: target, from: from)
+            return await creep(to: target, from: from, timeout: Self.creepTimeout(miss: ptMiss, calibration: c))
         }
         return await land(on: target)
+    }
+
+    /// Time allowed for `creep` to close a gap of `miss` units: at least 4 s (plenty at the X1 Ultra's ~15 units/s),
+    /// longer for a camera whose calibrated slowest steps are slower, so the creep isn't cut off short of the point.
+    static func creepTimeout(miss: Int, calibration c: MotionCalibration) -> Double {
+        let slowest = max(min(c.panUnitsPerSecondPerStep, c.tiltUnitsPerSecondPerStep), 1)
+        return min(max(4, Double(miss) / slowest + 1), 12)
     }
 
     /// Closes a small pan/tilt gap with the slowest drive steps (about 15 units/s), stopping each axis when it is
