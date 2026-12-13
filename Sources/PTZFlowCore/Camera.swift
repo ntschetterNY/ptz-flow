@@ -122,6 +122,10 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     /// focus followed), which showed as a small zoom bump after every landing. An instant tele-then-stop and
     /// wide-then-stop pair moves the lens by a few units out and back, which is invisible.
     private func refreshZoomReading() async {
+        // Never while a zoom direct may still be running: the drive pair stops it where it is. On 12-13 a landing
+        // correction of ~200 units was cut off this way, so the zoom stopped short and the saved focus was soft.
+        let wait = zoomBusy
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
         sendZoomNudgePair()
         lock.lock(); lastZoomSpeed = 0; lock.unlock()
         try? await Task.sleep(nanoseconds: 120_000_000)
@@ -145,11 +149,12 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         let now = Date()
         let from = lastRealZoom ?? target
         let d = Double(abs(target - from))
-        zoomDirect = (from, target, now, now.addingTimeInterval(d / Self.zoomDirectSpeed + 0.4))
+        zoomDirect = (from, target, now, now.addingTimeInterval(d / Self.zoomDirectSpeed + 0.7))
         focusDirectBlocked = true
         // Measured 12-13 from the picture: a zoom direct starts about 0.15 s after it's sent and runs about
         // 3,400 units/s.
-        zoomDirectBusyUntil = now.addingTimeInterval(d / 3000 + 0.25)
+        // The start point can be a stale reading, so never assume it is over in under 0.8 s.
+        zoomDirectBusyUntil = now.addingTimeInterval(max(d / 3000 + 0.45, 0.8))
     }
 
     /// Called (under `lock`) when a zoom command replaces a running zoom direct.

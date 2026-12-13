@@ -229,6 +229,10 @@ final class AppModel: ObservableObject {
                 self.addLog(landed.map { $0 == f || abs($0 - f) <= Self.focusTolerance
                     ? "Focus set to \(what) (\(f))"
                     : "Focus for “\(label)” ended at \(String($0)), not \(f)" } ?? "Focus sent to \(what) (couldn't read it back)")
+                // In manual focus the camera moves focus with the zoom, and the zoom doesn't always stop at exactly
+                // the same place (measured 12-13: up to 200 units off at tele, which is soft). In One Push mode the
+                // saved point puts the lens next to the right focus and a One Push from there finishes the job.
+                if focus == .onePush, !move.trackAfterArriving, !Task.isCancelled { await self.lockFocus(camera) }
             }
             if move.trackAfterArriving { self.startTracking(keepFocus: savedFocus != nil) }
             if focus != .manual, savedFocus == nil, !move.trackAfterArriving { await self.lockFocus(camera) }
