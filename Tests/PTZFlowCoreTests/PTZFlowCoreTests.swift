@@ -238,6 +238,8 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
     var dropEvery = 0
     private var reads = 0
     private var absoluteTarget: Pose?
+    /// A zoom direct (zoomTo) in progress: the zoom runs there on its own while pan/tilt keep driving.
+    private var zoomTarget: Int?
     private var p = (pan: 0.0, tilt: 0.0, zoom: 0.0)
     private var v = (pan: 0, tilt: 0, zoom: 0)
     /// The zoom's top speed (units/s) at each zoom position (like the BirdDog's lower top speed toward telephoto).
@@ -294,6 +296,11 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
             p.tilt += want.1 * dt
             p.zoom += want.2 * dt
         }
+        if let z = zoomTarget {
+            let d = Double(z) - p.zoom, step = 3000 * dt
+            p.zoom = abs(d) <= step ? Double(z) : p.zoom + (d > 0 ? step : -step)
+            av.zoom = 0
+        }
         p.tilt = max(p.tilt, tiltMin)
         p.zoom = min(max(p.zoom, zoomMin), zoomMax)
     }
@@ -312,12 +319,22 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         v = (0, 0, 0)
         av = (0, 0, 0)
         absoluteTarget = pose
+        zoomTarget = nil
+    }
+
+    func zoomTo(_ zoom: Int) {
+        lock.lock(); defer { lock.unlock() }
+        integrate()
+        v.zoom = 0
+        av.zoom = 0
+        zoomTarget = zoom
     }
 
     func drive(panSpeed: Int, tiltSpeed: Int, zoomSpeed: Int) {
         lock.lock(); defer { lock.unlock() }
         integrate()
         absoluteTarget = nil
+        if zoomSpeed != 0 { zoomTarget = nil } // a zoom drive takes over from a zoom direct
         v = (panSpeed, tiltSpeed, zoomSpeed)
         glideSpeeds.append(panSpeed)
     }
@@ -327,6 +344,7 @@ final class SimulatedCamera: PTZCamera, @unchecked Sendable {
         integrate()
         v = (0, 0, 0)
         absoluteTarget = nil
+        zoomTarget = nil
     }
 
     func setAutoFocus(_ on: Bool) {}

@@ -68,13 +68,18 @@ final class AutoUpdater: ObservableObject {
         let built = builtCommit ?? ""
         Task.detached {
             let fetch = Self.run("cd \(Self.quote(dir)) && git fetch --quiet origin main && git rev-parse origin/main")
+            // A build from a branch that already contains main (a test build) is not out of date: updating it
+            // would rebuild the same branch, find it still differs from main, and restart the app forever.
+            let latestSHA = fetch.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let contained = !built.isEmpty && !latestSHA.isEmpty && Self.run(
+                "cd \(Self.quote(dir)) && git merge-base --is-ancestor \(Self.quote(latestSHA)) \(Self.quote(built))").status == 0
             await MainActor.run {
                 guard fetch.status == 0 else {
                     self.state = .failed("Couldn't reach GitHub to check for updates.")
                     return
                 }
                 let latest = fetch.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                if latest.isEmpty || latest == built {
+                if latest.isEmpty || latest == built || contained {
                     self.state = .upToDate
                     return
                 }
