@@ -359,6 +359,69 @@ public struct SteadyStepper: Sendable {
     }
 }
 
+/// One measurement of how far the camera itself carries the focus while a zoom direct finishes a move: the zoom
+/// reading the lens had come to rest on, and the change in focus position from there to the landing.
+public struct FocusCarry: Codable, Equatable, Sendable {
+    public var zoom: Int
+    public var carry: Int
+
+    public init(zoom: Int, carry: Int) {
+        self.zoom = zoom
+        self.carry = carry
+    }
+}
+
+/// In manual focus the X1 Ultra moves the focus along with the zoom to hold the subject's distance, and a saved
+/// focus position is only right where the zoom direct for that shot puts the lens (the sharp window is about
+/// ±10 focus units; measured 12-31). A glide's zoom stops a few hundred units from there, so the focus sent at
+/// that moment is the saved one minus what the camera will add while the zoom direct covers the rest. That
+/// amount is a straight line in the zoom reading (about -0.25 focus units per zoom unit at the wide shot, -0.53
+/// at the pulpit close-up), learned per shot from where the focus really ended after each move.
+public enum FocusCarryMath {
+    /// Measurements kept per shot.
+    public static let kept = 6
+
+    /// The camera's focus change per zoom unit when nothing has been measured yet.
+    public static func defaultSlope(atZoom zoom: Int) -> Double {
+        let f = min(max((Double(zoom) - 9000) / 6500, 0), 1)
+        return -(0.25 + 0.28 * f)
+    }
+
+    /// A 16-bit focus difference (focus positions wrap: a close-up at full tele reads just past 0).
+    public static func wrap(_ d: Int) -> Int { Int(Int16(truncatingIfNeeded: d)) }
+
+    /// The line through the measurements: its slope and the point it passes through. Nil without measurements.
+    public static func line(_ points: [FocusCarry], target: Int) -> (slope: Double, zoom: Double, carry: Double)? {
+        guard !points.isEmpty else { return nil }
+        let n = Double(points.count)
+        let zm = points.reduce(0.0) { $0 + Double($1.zoom) } / n
+        let cm = points.reduce(0.0) { $0 + Double($1.carry) } / n
+        var slope = defaultSlope(atZoom: target)
+        let zs = points.map(\.zoom)
+        if points.count >= 2, let lo = zs.min(), let hi = zs.max(), hi - lo >= 100 {
+            let sxx = points.reduce(0.0) { $0 + pow(Double($1.zoom) - zm, 2) }
+            let sxy = points.reduce(0.0) { $0 + (Double($1.zoom) - zm) * (Double($1.carry) - cm) }
+            slope = min(max(sxy / sxx, -1.2), -0.05)
+        }
+        return (slope, zm, cm)
+    }
+
+    /// How far the camera will carry the focus when a zoom direct takes the lens from this reading to the
+    /// shot's landing. 0 while nothing has been measured for the shot.
+    public static func carry(_ points: [FocusCarry], target: Int, from zoom: Int) -> Double {
+        guard let l = line(points, target: target) else { return 0 }
+        return l.carry + l.slope * (Double(zoom) - l.zoom)
+    }
+
+    /// The zoom reading the lens has where the shot's zoom direct lands it (where nothing is left to carry), so
+    /// a glide can stop its zoom right next to it. Nil while nothing has been measured.
+    public static func restZoom(_ points: [FocusCarry], target: Int) -> Int? {
+        guard let l = line(points, target: target) else { return nil }
+        let rest = l.zoom - l.carry / l.slope
+        return Int(min(max(rest, Double(target) - 400), Double(target) + 400).rounded())
+    }
+}
+
 /// Plays moves on a camera: a smooth glide by streaming small speed commands along the easing curve,
 /// then a guaranteed landing with the camera's own absolute-position move, so it always ends exactly on the
 /// saved end point even when the speed calibration is off.
@@ -387,6 +450,15 @@ public final class MoveEngine: @unchecked Sendable {
 
     /// The zoom target of the last zoom direct this engine sent at the end of a glide.
     private var zoomDirectedTo: Int?
+    /// What the camera adds to the focus while it finishes each shot's zoom, by the shot's zoom target.
+    public var focusCarry: [Int: [FocusCarry]] = [:]
+    /// Called when a move has added a measurement to `focusCarry`, so the app can save it.
+    public var onFocusCarryLearned: (@Sendable ([Int: [FocusCarry]]) -> Void)?
+    /// The focus sent ahead of this move's zoom direct: for which shot, from which zoom reading, what, and when.
+    private var focusPull: (target: Int, zoom: Int, sent: Int, at: Date)?
+    /// Focus readings this close to the saved focus count as there (measured 12-31 at the wide shot: full
+    /// sharpness within about ±5 focus units, clearly soft at ±10).
+    public static let focusTolerance = 5
 
     public init(camera: PTZCamera, calibration: MotionCalibration = MotionCalibration(), speedMap: SpeedMap? = nil) {
         self.camera = camera
@@ -396,10 +468,13 @@ public final class MoveEngine: @unchecked Sendable {
 
     /// Runs a whole move. Most moves are just "go to the end point"; a start point (A) is optional.
     @discardableResult
-    /// `zoomDone` is called once, as soon as the glide's zoom has stopped (pan and tilt may still be finishing):
-    /// the moment a saved focus can be sent without the zoom dragging it off again.
-    public func perform(_ move: Move, progress: @escaping @Sendable (Double) -> Void = { _ in },
+    /// `focus` is the shot's saved focus position: it is sent the moment the glide's zoom has come to rest, just
+    /// ahead of the zoom direct that finishes the zoom, so the focus pull happens while pan and tilt are still
+    /// finishing. Call `settleFocus(on:)` afterwards to check it.
+    /// `zoomDone` is called once, as soon as the glide's zoom has stopped (pan and tilt may still be finishing).
+    public func perform(_ move: Move, focus: Int? = nil, progress: @escaping @Sendable (Double) -> Void = { _ in },
                         zoomDone: @escaping @Sendable () -> Void = {}) async -> Outcome {
+        focusPull = nil
         if move.motion == .camera {
             let outcome = await cameraMove(to: move.end, speed: move.cameraSpeed, progress: progress)
             progress(1)
@@ -417,9 +492,24 @@ public final class MoveEngine: @unchecked Sendable {
         }
         let glideStart = current
         zoomDirectedTo = nil
-        if !MotionMath.isClose(current, move.end, calibration: calibration) {
-            await glide(from: current, to: move.end, duration: move.duration, easing: move.easing, progress: progress,
-                        zoomDone: zoomDone)
+        // The zoom is driven to the reading the lens has where this shot's zoom direct lands it, which is not the
+        // target's own number (a zoom direct to 9269 rests at a reading of 9122 on the X1 Ultra). Until 0.15.10
+        // the drive aimed at the target, so a second recall of the shot the camera was already on zoomed 147
+        // units past the first landing and stayed there, and the saved focus was soft (seen 12-31).
+        //
+        // A zoom that reads as the target itself is resting on that zoom direct (the camera answers with about
+        // the target until the zoom is next driven, also after the app has been restarted): nothing to drive.
+        var aim = move.end
+        if abs(current.zoom - move.end.zoom) <= 16 {
+            aim.zoom = current.zoom
+        } else if let rest = FocusCarryMath.restZoom(focusCarry[move.end.zoom] ?? [], target: move.end.zoom) {
+            aim.zoom = rest
+        }
+        if !MotionMath.isClose(current, aim, calibration: calibration) {
+            await glide(from: current, to: aim, duration: move.duration, easing: move.easing, progress: progress,
+                        zoomDone: zoomDone, zoomTarget: move.end.zoom, focus: focus)
+        } else {
+            finishZoom(at: current.zoom, on: move.end.zoom, focus: focus)
         }
         if Task.isCancelled { camera.stopAll(); return .cancelled }
         let outcome = await settle(on: move.end, from: glideStart)
@@ -551,9 +641,12 @@ public final class MoveEngine: @unchecked Sendable {
     /// 5. After the move, the recorded readings refine the SpeedMap.
     ///
     /// `easing` is kept for older saved moves but no longer shapes the motion.
+    /// `to.zoom` is the zoom READING to drive to; `zoomTarget` is the zoom direct that then finishes it (they
+    /// differ on the X1 Ultra, see `perform`). `focus` is sent just ahead of that zoom direct.
     func glide(from: Pose, to: Pose, duration: Double, easing _: Easing, progress: @Sendable (Double) -> Void,
-               zoomDone: @Sendable () -> Void = {}) async {
+               zoomDone: @Sendable () -> Void = {}, zoomTarget: Int? = nil, focus: Int? = nil) async {
         let c = calibration
+        let lensTarget = zoomTarget ?? to.zoom
         let lag = max(c.latency, camera.latencyEstimate * 0.75 + 0.03)
         let hold = min(max(c.holdTime, 0.04), 0.5)
         let map = speedMap
@@ -698,10 +791,14 @@ public final class MoveEngine: @unchecked Sendable {
             // shot had stopped: a stop, a pause, then a snap. (A zoom direct sent as the stop instead of the coast
             // was tried: the lens lurched over the last ~300 units.)
             if !active[2], zoomStoppedAt == nil { zoomStoppedAt = t }
-            if !zoomReported, let at = zoomStoppedAt, t - at >= Self.zoomCoastTime, let r {
+            // 0.15.10: the finish waits until the zoom READS still. A fast zoom-out goes on for up to half a second
+            // after its stop, and what the camera adds to the focus during the zoom direct depends on exactly
+            // where the lens starts from (a reading taken 0.3 s after the stop was up to 150 units early).
+            if !zoomReported, let at = zoomStoppedAt, t - at >= Self.zoomCoastTime, let r,
+               Self.zoomAtRest(readings.value, since: at) || t - at >= Self.zoomRestTimeout {
                 zoomReported = true
                 zoomRest = r
-                zoomFinished = finishZoom(at: r.pose.zoom, on: to.zoom)
+                zoomFinished = finishZoom(at: r.pose.zoom, on: lensTarget, focus: focus)
                 zoomDone()
             }
             if !active.contains(true) { break }
@@ -779,9 +876,13 @@ public final class MoveEngine: @unchecked Sendable {
         if !zoomReported, !Task.isCancelled {
             let at = zoomStoppedAt ?? Date().timeIntervalSince(started)
             await Self.sleep(until: started.addingTimeInterval(at + Self.zoomCoastTime))
+            while !Task.isCancelled, !Self.zoomAtRest(readings.value, since: at),
+                  Date().timeIntervalSince(started) - at < Self.zoomRestTimeout {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
             if let p = await readPose() {
                 zoomRest = MoveTrace.Sample(t: Date().timeIntervalSince(started), pose: p)
-                zoomFinished = finishZoom(at: p.zoom, on: to.zoom)
+                zoomFinished = finishZoom(at: p.zoom, on: lensTarget, focus: focus)
             }
             zoomReported = true
             zoomDone()
@@ -834,25 +935,128 @@ public final class MoveEngine: @unchecked Sendable {
         }
     }
 
-    /// How long the zoom takes to come to rest after a stop (measured: about 0.3 s, network included).
+    /// The least time the zoom takes to come to rest after a stop (measured: about 0.3 s, network included).
     static let zoomCoastTime = 0.3
+    /// The zoom is taken to be at rest by now even if its readings haven't said so.
+    static let zoomRestTimeout = 1.5
+
+    /// Whether the zoom has read the same for about a third of a second, in readings taken after its stop at
+    /// time `since`. (The X1 Ultra's zoom readings come in coarse steps, about 147 units at the wide end, so two
+    /// equal readings in a row can still be a lens that is creeping.)
+    static func zoomAtRest(_ samples: [MoveTrace.Sample], since: Double) -> Bool {
+        let after = samples.filter { $0.t >= since + 0.1 }
+        guard let last = after.last else { return false }
+        var first = last
+        for s in after.reversed() {
+            guard abs(s.pose.zoom - last.pose.zoom) <= 2 else { break }
+            first = s
+        }
+        return last.t - first.t >= 0.28
+    }
     /// Pan and tilt are paced to end this long after the zoom, so the zoom's exact finish (and the focus after
     /// it) happen while the shot is still moving.
     static let panTiltTail = 0.5
     /// Pan/tilt units an axis may end past the end point without being brought back.
     static let overshootAllowance = 24
 
-    /// Sends the zoom straight to `target` with the camera's zoom direct when it stopped too far off for a saved
-    /// focus to be sharp (the X1 Ultra moves the focus with the zoom, about 0.35 focus units per zoom unit at wide
-    /// and twice that at tele; a sharp picture allows about ±20). Returns whether it did. A zoom direct is
-    /// avoided when it can be: afterwards the camera ignores focus direct until a tiny zoom drive.
+    /// Finishes the zoom with the camera's zoom direct, so the lens ends in exactly the same place every time
+    /// the shot is recalled (the X1 Ultra moves the focus with the zoom, about 0.25 focus units per zoom unit at
+    /// wide and 0.53 at tele, and a sharp picture allows about ±10). Returns whether it sent one: nothing is sent
+    /// when the lens already rests on this target's zoom direct.
+    ///
+    /// The saved `focus` goes first, less what the camera will add to it while the zoom direct runs. In that
+    /// order the camera takes both and the focus ends on the saved position within a few units (measured 12-31,
+    /// 12 landings on two shots). The other order needs a tele/wide zoom drive pair before the camera accepts a
+    /// focus position at all, which blurs the picture for almost a second after the shot has landed.
     @discardableResult
-    func finishZoom(at zoom: Int, on target: Int) -> Bool {
-        let allowed = target > 12000 ? 24 : 48
-        guard abs(target - zoom) > allowed else { return false }
+    func finishZoom(at zoom: Int, on target: Int, focus: Int? = nil) -> Bool {
+        guard camera.zoomHeldAt != target else { return false }
+        if let focus {
+            let carry = FocusCarryMath.carry(focusCarry[target] ?? [], target: target, from: zoom)
+            let first = (focus - Int(carry.rounded())) & 0xFFFF
+            let sent = camera.pullFocus(first)
+            if sent { focusPull = (target, zoom, first, Date()) }
+            VISCAClient.note("finish: zoom reads \(zoom), direct \(target); focus \(focus) less carry \(Int(carry.rounded())) = \(first)\(sent ? "" : " (not sent: zoom direct in the way)")")
+        }
         camera.zoomTo(target)
         zoomDirectedTo = target
         return true
+    }
+
+    /// After `perform`: waits for the focus pull to finish, reads the lens and returns its focus position. What
+    /// the camera added to the focus on the way in is remembered for this shot's next landing. If the lens is
+    /// not on the saved position (the first landing on a shot after an update, a lost command, a One Push or a
+    /// camera preset recalled in between), the landing is done once more from where the lens is now: the zoom
+    /// is released, and the focus and the shot's zoom direct (`zoom`) are sent again with what was just learned.
+    /// That one shows (a moment of blur). Without `zoom` the focus position is simply forced.
+    public func settleFocus(on saved: Int, zoom: Int? = nil) async -> Int? {
+        let pull = focusPull
+        focusPull = nil
+        // The pull takes about a second for 120 units and the zoom direct runs alongside it. Reading the focus
+        // sends a focus stop, which would end a pull that is still running.
+        let since = pull.map { Date().timeIntervalSince($0.at) } ?? 0
+        let wait = max(1.7 - since, camera.zoomBusy + 0.5)
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+        guard !Task.isCancelled, var reading = await steadyFocus() else { return nil }
+        VISCAClient.note("focus landed on \(reading), saved \(saved)\(pull.map { " (sent \($0.sent) from zoom \($0.zoom))" } ?? "")")
+        if let pull { learnCarry(pull, landed: reading) }
+        for _ in 0..<2 {
+            if abs(FocusCarryMath.wrap(reading - saved)) <= Self.focusTolerance { break }
+            var again: (target: Int, zoom: Int, sent: Int, at: Date)?
+            if let zoom {
+                // Forcing the focus where the lens is after the release would leave it wrong again as soon as
+                // the zoom goes back onto the shot (near tele the release moves the zoom about 30 units).
+                await camera.releaseZoomHold()
+                guard !Task.isCancelled, let here = await stillPose() else { break }
+                finishZoom(at: here.zoom, on: zoom, focus: saved)
+                again = focusPull
+                focusPull = nil
+            }
+            if again == nil { camera.setFocus(saved) }
+            try? await Task.sleep(nanoseconds: UInt64((camera.zoomBusy + 1.7) * 1_000_000_000))
+            guard !Task.isCancelled, let now = await steadyFocus() else { break }
+            reading = now
+            VISCAClient.note("focus put right: landed on \(reading), saved \(saved)\(again.map { " (sent \($0.sent) from zoom \($0.zoom))" } ?? "")")
+            if let again { learnCarry(again, landed: reading) }
+        }
+        return reading
+    }
+
+    /// The camera's position once its zoom has read the same three times running.
+    func stillPose() async -> Pose? {
+        var last: Pose?
+        var same = 0
+        for _ in 0..<12 {
+            guard let p = await readPose() else { return last }
+            same = p.zoom == last?.zoom ? same + 1 : 0
+            last = p
+            if same >= 2 { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return last
+    }
+
+    /// The lens's focus position once two readings in a row agree (a stray reply can't pass for one).
+    func steadyFocus() async -> Int? {
+        var last: Int?
+        for _ in 0..<6 {
+            guard let v = await camera.readFocus() else { continue }
+            if let last, abs(FocusCarryMath.wrap(v - last)) <= 2 { return v }
+            last = v
+        }
+        return nil
+    }
+
+    func learnCarry(_ pull: (target: Int, zoom: Int, sent: Int, at: Date), landed: Int) {
+        let carry = FocusCarryMath.wrap(landed - pull.sent)
+        var points = focusCarry[pull.target] ?? []
+        // A zoom direct from further away than a glide ever stops, or a focus that ended nowhere near the line
+        // (a lost command), says nothing about the lens.
+        guard abs(pull.zoom - pull.target) <= 1500, abs(carry) <= 900 else { return }
+        if points.count >= 3, abs(Double(carry) - FocusCarryMath.carry(points, target: pull.target, from: pull.zoom)) > 60 { return }
+        points.append(FocusCarry(zoom: pull.zoom, carry: carry))
+        focusCarry[pull.target] = Array(points.suffix(FocusCarryMath.kept))
+        onFocusCarryLearned?(focusCarry)
     }
 
     /// Finishes on `target`. Usually the glide already ended within the tolerance and nothing happens.
@@ -870,7 +1074,9 @@ public final class MoveEngine: @unchecked Sendable {
         // Right after a zoom direct the camera reports its target; the zoom is where it was sent.
         // After a zoom direct the zoom is where the camera puts that target, which can read 100-200 off it
         // (9269 reads 9122 on the X1 Ultra) but is the same every time: leave it.
-        if busy > 0 || zoomDirectedTo == target.zoom || abs(now.zoom - target.zoom) <= 8 { now.zoom = target.zoom }
+        if busy > 0 || zoomDirectedTo == target.zoom || camera.zoomHeldAt == target.zoom || abs(now.zoom - target.zoom) <= 8 {
+            now.zoom = target.zoom
+        }
         VISCAClient.note("settle: at \(now.pan),\(now.tilt),\(now.zoom) target \(target.pan),\(target.tilt),\(target.zoom) busy \(busy)")
         if MotionMath.isOnTarget(now, target, tolerance: c.settleTolerance) { return .arrived }
         // 0.15.8: the camera's absolute pan/tilt move ignores its speed byte on the X1 Ultra (700 units in about
@@ -878,7 +1084,8 @@ public final class MoveEngine: @unchecked Sendable {
         // at the slowest drive steps instead, and the zoom (already finished by zoom direct) is left alone.
         let ptMiss = max(abs(now.pan - target.pan), abs(now.tilt - target.tilt))
         if ptMiss <= 60, abs(now.zoom - target.zoom) <= 64 {
-            return await creep(to: target, from: from)
+            // Long enough for the gap at the slowest steps (a camera whose slow steps are slower than the X1 Ultra's).
+            return await creep(to: target, from: from, timeout: max(4, Double(ptMiss) / 5))
         }
         return await land(on: target)
     }

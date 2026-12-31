@@ -154,6 +154,13 @@ final class AppModel: ObservableObject {
         engine.onSpeedMapLearned = { m in
             if let data = try? JSONEncoder().encode(m) { UserDefaults.standard.set(data, forKey: "speedMap") }
         }
+        if let data = UserDefaults.standard.data(forKey: "focusCarry"),
+           let carry = try? JSONDecoder().decode([Int: [FocusCarry]].self, from: data) {
+            engine.focusCarry = carry
+        }
+        engine.onFocusCarryLearned = { carry in
+            if let data = try? JSONEncoder().encode(carry) { UserDefaults.standard.set(data, forKey: "focusCarry") }
+        }
         engine.onTrace = { [weak self] trace in
             Task { @MainActor in self?.record(trace) }
         }
@@ -163,7 +170,12 @@ final class AppModel: ObservableObject {
             connected = pose != nil
             addLog(pose != nil ? "Connected to camera at \(host)" : "No reply from \(host) on VISCA port 52381")
             lastZoom = pose?.zoom
-            if let f = fixedFocus(forZoom: pose?.zoom) { cam.setFocus(f) } // start out at the fixed focus if it suits this shot
+            // Start out at the fixed focus if it suits this shot, unless the lens is already about there: forcing
+            // a focus position right after connecting takes a zoom nudge, which shows.
+            if let f = fixedFocus(forZoom: pose?.zoom) {
+                let now = await cam.readFocus()
+                if now.map({ abs(FocusCarryMath.wrap($0 - f)) > 10 }) ?? true { cam.setFocus(f) }
+            }
             if fixedFocus != nil, fixedFocusZoom == nil {
                 addLog("The fixed focus point was set by an older version and isn't used any more. Set it again on the shot it belongs to.")
             }
@@ -195,17 +207,15 @@ final class AppModel: ObservableObject {
         addLog("Going to “\(label)”")
         let focus = focusMode
         let savedFocus = move.focus ?? fixedFocus(forZoom: move.end.zoom)
-        let focusSent = FocusLatch()
         moveTask = Task { [weak self] in
             await self?.stopTracking(easeOut: true)
             if focus != .manual || savedFocus != nil { camera.setAutoFocus(false) } // hold focus during the move (no hunting mid-glide)
-            // A saved focus is pulled as soon as the zoom stops, while pan and tilt are still finishing. Not
-            // earlier: in manual focus the camera moves the focus along with the zoom, so a focus sent halfway
-            // (0.15.7) was dragged off by the rest of the zoom.
-            let outcome = await engine.perform(move, progress: { p in
+            // A saved focus is pulled once, as soon as the zoom stops, while pan and tilt are still finishing (the
+            // engine sends it just ahead of the zoom's exact finish). Not earlier: in manual focus the camera
+            // moves the focus along with the zoom, so a focus sent halfway (0.15.7) was dragged off by the rest
+            // of the zoom.
+            let outcome = await engine.perform(move, focus: savedFocus, progress: { p in
                 Task { @MainActor in self?.progress = p }
-            }, zoomDone: {
-                if let f = savedFocus, focusSent.claim() { camera.setFocus(f) }
             })
             guard let self, !Task.isCancelled, outcome != .cancelled else { return }
             if self.runningMoveID == runningID { self.runningMoveID = nil }
@@ -220,19 +230,18 @@ final class AppModel: ObservableObject {
                 break
             }
             if let f = savedFocus {
-                // Again on arrival, after the landing's zoom (the camera waits for it), then checked against the
-                // lens and sent again if it didn't get there (a lost UDP command, or a preset recalled elsewhere).
-                camera.setFocus(f)
-                let landed = await self.confirmFocus(f, camera: camera)
+                // Checked against the lens once the pull has finished, and forced only if it isn't there (the
+                // first landing on a shot after an update, a lost UDP command, a preset recalled elsewhere).
+                // 0.15.9 sent the focus a second time on arrival, read it, and in One Push mode ran a One Push
+                // after it. Measured from the picture on 12-31: every extra focus command shows as a dip in
+                // sharpness, and the One Push blurred the shot for about two seconds and then settled 70 units
+                // away from the saved point (soft). The saved point is where the focus stays.
+                let landed = await engine.settleFocus(on: f, zoom: move.end.zoom)
                 guard !Task.isCancelled else { return }
                 let what = move.focus != nil ? "the saved point for “\(label)”" : "the fixed focus point"
-                self.addLog(landed.map { $0 == f || abs($0 - f) <= Self.focusTolerance
+                self.addLog(landed.map { abs(FocusCarryMath.wrap($0 - f)) <= MoveEngine.focusTolerance
                     ? "Focus set to \(what) (\(f))"
                     : "Focus for “\(label)” ended at \(String($0)), not \(f)" } ?? "Focus sent to \(what) (couldn't read it back)")
-                // In manual focus the camera moves focus with the zoom, and the zoom doesn't always stop at exactly
-                // the same place (measured 12-13: up to 200 units off at tele, which is soft). In One Push mode the
-                // saved point puts the lens next to the right focus and a One Push from there finishes the job.
-                if focus == .onePush, !move.trackAfterArriving, !Task.isCancelled { await self.lockFocus(camera) }
             }
             if move.trackAfterArriving { self.startTracking(keepFocus: savedFocus != nil) }
             if focus != .manual, savedFocus == nil, !move.trackAfterArriving { await self.lockFocus(camera) }
@@ -432,25 +441,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Focus readings this close to the target count as there.
-    static let focusTolerance = 12
-
-    /// Waits for a focus sent with `setFocus` to arrive, reads the lens, and sends it again (up to twice) if it
-    /// isn't there. Returns the last reading.
-    func confirmFocus(_ f: Int, camera: BirdDogCamera) async -> Int? {
-        var reading: Int?
-        for attempt in 0..<3 {
-            // Wait for any zoom the focus waits for, then for the lens itself (about a second).
-            try? await Task.sleep(nanoseconds: UInt64((camera.focusDelay + 1.4) * 1_000_000_000))
-            guard !Task.isCancelled else { return reading }
-            reading = await readSteadyFocus(camera)
-            // Focus positions wrap around 16 bits (a close-up at full tele reads just past 0).
-            if let r = reading, abs(Int(Int16(truncatingIfNeeded: r &- f))) <= Self.focusTolerance { return r }
-            if attempt < 2 { camera.setFocus(f) }
-        }
-        return reading
-    }
-
     /// When the Refocus (One Push) last started; a focus read during it would stop it.
     private var lastRefocus = Date.distantPast
 
@@ -491,7 +481,7 @@ final class AppModel: ObservableObject {
             }
             moves[i].focus = value
             saveMoves()
-            camera.setFocus(value) // hold it right here (manual focus)
+            camera.setAutoFocus(false) // hold it right here (manual focus); the lens is already on it
             addLog("Saved focus for “\(moves[i].name)” (\(value))")
         }
     }
@@ -567,7 +557,7 @@ final class AppModel: ObservableObject {
             }
             fixedFocus = value
             fixedFocusZoom = await camera.readPose()?.zoom
-            camera.setFocus(value) // manual focus, held right here
+            camera.setAutoFocus(false) // manual focus, held right here; the lens is already on it
             addLog("Fixed focus point set (\(value)). Moves without their own focus that end at about this zoom go to it; others focus on arrival.")
         }
     }
@@ -1092,18 +1082,5 @@ final class AppModel: ObservableObject {
         let time = Date().formatted(date: .omitted, time: .standard)
         log.insert("\(time)  \(text)", at: 0)
         if log.count > 50 { log.removeLast() }
-    }
-}
-
-/// Lets exactly one caller through, from any thread (used to send a saved focus once per move).
-final class FocusLatch: @unchecked Sendable {
-    private let lock = NSLock()
-    private var used = false
-
-    func claim() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if used { return false }
-        used = true
-        return true
     }
 }

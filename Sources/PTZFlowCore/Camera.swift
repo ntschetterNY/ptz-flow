@@ -29,6 +29,16 @@ public protocol PTZCamera: AnyObject, Sendable {
     func zoomTo(_ zoom: Int)
     /// Seconds until a running zoom direct should be done (0 if none).
     var zoomBusy: Double { get }
+    /// Sends the lens to a focus position right now, without waiting for anything, if the camera will take a
+    /// focus position at this moment. Returns false (and sends nothing) when it won't.
+    @discardableResult func pullFocus(_ position: Int) -> Bool
+    /// The target of the zoom direct the lens is resting on (or still travelling to); nil once the zoom has been
+    /// driven since.
+    var zoomHeldAt: Int? { get }
+    /// Makes the camera take focus positions again after a zoom direct (and report the real zoom). The lens
+    /// moves a little and the picture blurs for a moment, so it is for putting a missed focus right, not for
+    /// every landing.
+    func releaseZoomHold() async
 }
 
 public extension PTZCamera {
@@ -40,6 +50,9 @@ public extension PTZCamera {
     func moveAbsolute(to pose: Pose, panSpeed: Int, tiltSpeed: Int) { moveAbsolute(to: pose, speed: max(panSpeed, tiltSpeed)) }
     func zoomTo(_ zoom: Int) {}
     var zoomBusy: Double { 0 }
+    @discardableResult func pullFocus(_ position: Int) -> Bool { setFocus(position); return true }
+    var zoomHeldAt: Int? { nil }
+    func releaseZoomHold() async {}
 }
 
 /// A BirdDog PTZ camera controlled over VISCA-over-IP.
@@ -51,11 +64,17 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     private var lastPanTiltSent = Date.distantPast
     private let lock = NSLock()
     private let inquiries = AsyncMutex()
-    /// The BirdDog answers a zoom position inquiry with the TARGET of an absolute zoom (zoom direct) as soon as
-    /// it starts, while the lens takes seconds to get there, and keeps reporting it even after a zoom stop. Any
-    /// zoom drive command makes it report the lens again (found on Nathan's X1 Ultra, 2026-12-09). So while a
-    /// zoom direct runs, a reading equal to its target is replaced by an estimate, and once it should be done
-    /// (or was stopped) one tiny zoom drive refreshes the reading before it is trusted.
+    /// The BirdDog answers a zoom position inquiry with (about) the TARGET of an absolute zoom (zoom direct) as
+    /// soon as it starts, while the lens takes a while to get there, and keeps reporting it even after a zoom
+    /// stop. Any zoom drive command makes it report the lens again (found on Nathan's X1 Ultra, 2026-12-09). So
+    /// while a zoom direct runs the reading is replaced by an estimate, and once it has arrived the lens is
+    /// reported as being on that target until the zoom is next driven.
+    ///
+    /// Until 0.15.10 a tiny tele/wide drive pair was sent after every zoom direct to make the reading real (and
+    /// to let focus direct work again). Measured from the picture on 12-31: that pair blurs the shot for almost a
+    /// second, and near tele it leaves the zoom about 30 units from where the zoom direct put it, which is enough
+    /// to take a saved focus out of its sharp window. It is now sent only when a zoom direct was stopped halfway
+    /// (the lens is then somewhere unknown) or when a focus position has to be forced (`setFocus`).
     private var lastRealZoom: Int?
     private var zoomDirect: (from: Int, to: Int, sent: Date, until: Date)?
     private var zoomNeedsRefresh = false
@@ -63,12 +82,13 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     /// move) until a zoom drive command is sent; zoom stop, the speed-0 extended drive, a focus stop and an
     /// auto/manual toggle don't clear it (found on Nathan's X1 Ultra, 2026-12-13, by measuring the picture's
     /// sharpness over NDI). Every landing ends with a zoom direct, so the arrival focus never took.
-    private var focusDirectBlocked = false
+    /// It starts out true: the app can't know what the camera did before it connected, and since 0.15.10 every
+    /// landing leaves the camera in this state. (A focus position sent on that wrong assumption was dropped
+    /// by the camera, and the app took where the focus then sat as the camera's doing.)
+    private var focusDirectBlocked = true
     /// The last time a zoom direct was still travelling, so a focus can wait for it (focus follows the zoom).
     private var zoomDirectBusyUntil = Date.distantPast
     private let focusQueue = DispatchQueue(label: "ptzflow.focus")
-    /// Rough speed of a zoom direct, for the estimate (units/s). Erring slow only delays the refresh.
-    static let zoomDirectSpeed = 2500.0
 
     public init(host: String, port: UInt16 = VISCA.defaultPort) {
         self.host = host
@@ -94,15 +114,18 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         lock.lock()
         if let d = zoomDirect {
             let now = Date()
-            if abs(z - d.to) <= 8 && now < d.until {
+            if now < d.until {
                 // Still under way: the reading is just the target. Estimate where the lens is.
                 let f = min(max(now.timeIntervalSince(d.sent) / max(d.until.timeIntervalSince(d.sent), 0.01), 0), 1)
                 z = d.from + Int((Double(d.to - d.from) * f).rounded())
-                lock.unlock()
-                return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)
+            } else {
+                // Arrived: the lens rests where this target always puts it. (The camera's own answer stays a
+                // stale number near the target, e.g. 9258 or 9269 for 9269, until the zoom is driven.)
+                z = d.to
+                lastRealZoom = z
             }
-            zoomDirect = nil
-            if abs(z - d.to) <= 8 { zoomNeedsRefresh = true } // should be there by now; confirm with the lens
+            lock.unlock()
+            return Pose(pan: pt.pan, tilt: pt.tilt, zoom: z)
         }
         let refresh = zoomNeedsRefresh
         zoomNeedsRefresh = false
@@ -117,10 +140,10 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         return Pose(pan: pt.pan, tilt: pt.tilt, zoom: real)
     }
 
-    /// Makes the camera report the lens again after a zoom direct, and lets focus direct work again.
+    /// Makes the camera report the lens again after a zoom direct that was stopped halfway.
     /// 0.15.7 sent a 35 ms tele drive here: on the camera that zoomed in about 140 units every time (and the
     /// focus followed), which showed as a small zoom bump after every landing. An instant tele-then-stop and
-    /// wide-then-stop pair moves the lens by a few units out and back, which is invisible.
+    /// wide-then-stop pair nets about nothing, but it is not invisible (see `zoomDirect`).
     private func refreshZoomReading() async {
         // Never while a zoom direct may still be running: the drive pair stops it where it is. On 12-13 a landing
         // correction of ~200 units was cut off this way, so the zoom stopped short and the saved focus was soft.
@@ -128,7 +151,8 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
         sendZoomNudgePair()
         lock.lock(); lastZoomSpeed = 0; lock.unlock()
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        // The answer stays stale for about 0.6 s after the pair (measured 12-31).
+        try? await Task.sleep(nanoseconds: 750_000_000)
     }
 
     /// Tele at the slowest speed and stop at once, then the same wide: a zoom drive that leaves the lens where it
@@ -149,18 +173,22 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
         let now = Date()
         let from = lastRealZoom ?? target
         let d = Double(abs(target - from))
-        zoomDirect = (from, target, now, now.addingTimeInterval(d / Self.zoomDirectSpeed + 0.7))
         focusDirectBlocked = true
         // Measured 12-13 from the picture: a zoom direct starts about 0.15 s after it's sent and runs about
         // 3,400 units/s.
         // The start point can be a stale reading, so never assume it is over in under 0.8 s.
         zoomDirectBusyUntil = now.addingTimeInterval(max(d / 3000 + 0.45, 0.8))
+        zoomDirect = (from, target, now, zoomDirectBusyUntil)
     }
 
     /// Called (under `lock`) when a zoom command replaces a running zoom direct.
     private func endZoomDirect(byDrive: Bool) {
-        guard zoomDirect != nil else { return }
+        guard let d = zoomDirect else { return }
+        // A stop after it has arrived changes nothing: the lens still rests on that target (and the camera still
+        // ignores focus direct and answers with the stale zoom).
+        if !byDrive, Date() >= d.until { return }
         zoomDirect = nil
+        zoomDirectBusyUntil = .distantPast
         // A moving zoom drive already makes the readings real; a stop leaves them stuck at the target.
         zoomNeedsRefresh = !byDrive
     }
@@ -236,7 +264,8 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
 
     /// Manual focus at an exact lens position. In manual focus the BirdDog moves the focus along with the zoom,
     /// so a focus sent while a zoom direct is still travelling would be dragged off: it waits for the zoom
-    /// first, then clears the camera's after-zoom-direct block on focus direct.
+    /// first, then clears the camera's after-zoom-direct block on focus direct (with the tele/wide drive pair,
+    /// which shows as a moment of blur: a move's own focus goes through `pullFocus` instead).
     public func setFocus(_ position: Int) {
         lock.lock()
         let wait = max(zoomDirectBusyUntil.timeIntervalSinceNow, 0)
@@ -255,6 +284,32 @@ public final class BirdDogCamera: PTZCamera, @unchecked Sendable {
     }
 
     public var zoomBusy: Double { focusDelay }
+
+    public var zoomHeldAt: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return zoomDirect?.to
+    }
+
+    public func releaseZoomHold() async {
+        await inquiries.acquire()
+        defer { Task { await inquiries.release() } }
+        await refreshZoomReading()
+        lock.lock(); zoomNeedsRefresh = false; lock.unlock()
+    }
+
+    /// The focus position sent straight away. Used at the end of a move, just before the zoom direct that finishes
+    /// the zoom: sent in that order the camera takes both, and carries the focus along with the last of the zoom
+    /// (measured 12-31). After a zoom direct it would be ignored, so nothing is sent then.
+    @discardableResult
+    public func pullFocus(_ position: Int) -> Bool {
+        lock.lock()
+        let blocked = focusDirectBlocked
+        lock.unlock()
+        guard !blocked else { return false }
+        client.command(VISCA.focusMode(auto: false))
+        client.command(VISCA.focusDirect(position & 0xFFFF))
+        return true
+    }
 
     /// How long a focus sent now would wait for a zoom direct to finish (0 if none is running).
     public var focusDelay: Double {
